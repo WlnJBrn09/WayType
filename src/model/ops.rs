@@ -80,8 +80,10 @@ pub fn para_apply_char(p: &mut Paragraph, a: usize, b: usize, f: &dyn Fn(&mut Ru
     p.normalize();
 }
 
-fn container(p: PIdx) -> (u32, Option<(u16, u16)>) {
-    (p.block, p.cell.map(|(r, c, _)| (r, c)))
+/// Identity of the block list holding `p`: `None` for the top level of the story,
+/// or the table cell. Two positions with equal containers can be merged.
+fn container(p: PIdx) -> Option<(u32, u16, u16)> {
+    p.cell.map(|(r, c, _)| (p.block, r, c))
 }
 
 /// The block vector containing paragraph `p` and the index inside it.
@@ -403,7 +405,7 @@ pub fn apply_paras(blocks: &mut Vec<Block>, start: Pos, end: Pos, f: &mut dyn Fn
     }
 }
 
-/// Text between two positions (plain).
+/// Text between two positions (plain; suggested deletions and objects left out).
 pub fn range_text(blocks: &[Block], start: Pos, end: Pos) -> String {
     let mut s = String::new();
     let ps = paras_between(blocks, start.p, end.p);
@@ -411,8 +413,12 @@ pub fn range_text(blocks: &[Block], start: Pos, end: Pos) -> String {
         if let Some(p) = para_in(blocks, *pi) {
             let a = if *pi == start.p { start.off } else { 0 };
             let b = if *pi == end.p { end.off } else { p.len() };
-            let t: String = p.raw_text().chars().skip(a).take(b.saturating_sub(a)).filter(|c| *c != OBJ).collect();
-            s.push_str(&t);
+            for r in para_slice(p, a, b.max(a)) {
+                if r.inline.is_some() || matches!(&r.rev, Some(rv) if rv.kind == RevKind::Delete) {
+                    continue;
+                }
+                s.extend(r.text.chars().filter(|c| *c != OBJ));
+            }
             if k + 1 < ps.len() {
                 s.push('\n');
             }
@@ -474,4 +480,79 @@ pub fn for_each_para(blocks: &[Block], f: &mut dyn FnMut(&Paragraph)) {
             _ => {}
         }
     }
+}
+
+/// Every paragraph id used anywhere in the document (all tabs and stories).
+pub fn doc_para_ids(doc: &Document) -> std::collections::HashSet<u64> {
+    let mut ids = std::collections::HashSet::new();
+    for t in &doc.tabs {
+        t.for_each_story(&mut |b| for_each_para(b, &mut |p| {
+            ids.insert(p.id);
+        }));
+    }
+    ids
+}
+
+/// Give copied blocks fresh paragraph/table ids where they collide with `taken` (ids of
+/// content that was cut keep their id so links to it still work), and point `#heading=`
+/// links inside the blocks at the renumbered headings.
+pub fn renumber_ids(blocks: &mut [Block], taken: &std::collections::HashSet<u64>) {
+    let mut map = std::collections::HashMap::new();
+    for b in blocks.iter_mut() {
+        if let Block::Table(t) = b {
+            t.id = new_id();
+        }
+    }
+    for_each_para_mut(blocks, &mut |p| {
+        if taken.contains(&p.id) {
+            let n = new_id();
+            map.insert(p.id, n);
+            p.id = n;
+        }
+    });
+    remap_heading_links(blocks, &map);
+}
+
+/// Rewrite `#heading=<old>` links through `map`.
+pub fn remap_heading_links(blocks: &mut [Block], map: &std::collections::HashMap<u64, u64>) {
+    if map.is_empty() {
+        return;
+    }
+    for_each_para_mut(blocks, &mut |p| {
+        for r in &mut p.runs {
+            if let Some(l) = &mut r.link {
+                if let Some(n) = l.strip_prefix("#heading=").and_then(|s| s.parse::<u64>().ok()).and_then(|id| map.get(&id)) {
+                    *l = format!("#heading={n}");
+                }
+            }
+        }
+    });
+}
+
+/// Footnote ids referenced in `blocks`, in order.
+pub fn footnote_refs(blocks: &[Block]) -> Vec<u32> {
+    let mut v = Vec::new();
+    for_each_para(blocks, &mut |p| {
+        for r in &p.runs {
+            if let Some(Inline::FootnoteRef(id)) = r.inline.as_deref() {
+                v.push(*id);
+            }
+        }
+    });
+    v
+}
+
+/// Rewrite footnote references through `map`.
+pub fn remap_footnotes(blocks: &mut [Block], map: &std::collections::HashMap<u32, u32>) {
+    for_each_para_mut(blocks, &mut |p| {
+        for r in &mut p.runs {
+            if let Some(i) = &mut r.inline {
+                if let Inline::FootnoteRef(id) = &mut **i {
+                    if let Some(n) = map.get(id) {
+                        *id = *n;
+                    }
+                }
+            }
+        }
+    });
 }

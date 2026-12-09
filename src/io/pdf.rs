@@ -67,9 +67,25 @@ fn line(s: &mut Surface, x0: f32, y0: f32, x1: f32, y1: f32, c: Rgb, w: f32, das
 struct Res2 {
     fonts: HashMap<FontKey, Font>,
     images: HashMap<String, Option<Image>>,
+    /// fonts for characters the document font lacks (math, symbols, emoji), in the
+    /// order the screen uses them; built on first need
+    fallbacks: Option<Vec<(Font, Arc<Vec<u8>>)>>,
 }
 
 impl Res2 {
+    fn fallbacks(&mut self) -> &[(Font, Arc<Vec<u8>>)] {
+        self.fallbacks.get_or_insert_with(|| {
+            let mut v: Vec<Arc<Vec<u8>>> = vec![Arc::new(FontKey::new("STIX Two Text", false, false).file().to_vec())];
+            let defs = egui::FontDefinitions::default();
+            for name in defs.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default() {
+                if let Some(d) = defs.font_data.get(&name) {
+                    v.push(Arc::new((*d.font).as_ref().to_vec()));
+                }
+            }
+            v.into_iter().filter_map(|b| Font::new(Data::from(Arc::clone(&b)), 0).map(|f| (f, b))).collect()
+        })
+    }
+
     fn font(&mut self, k: FontKey) -> Font {
         self.fonts.entry(k).or_insert_with(|| Font::new(Data::from(k.file()), 0).expect("bundled font")).clone()
     }
@@ -100,7 +116,7 @@ impl Res2 {
             if obj.has_adjustments() {
                 crate::render::adjust(&mut rgba, obj);
             }
-            let [l, t, r, b] = obj.crop;
+            let [l, t, r, b] = obj.crop_fracs();
             if l + r > 0.0001 || t + b > 0.0001 {
                 let (w, h) = (rgba.width() as f32, rgba.height() as f32);
                 let x0 = (l * w) as u32;
@@ -133,13 +149,41 @@ fn draw_image(s: &mut Surface, res: &mut Res2, doc: &Document, obj: &ImageObj, x
 }
 
 fn draw_str(s: &mut Surface, res: &mut Res2, text: &str, key: FontKey, size: f32, x: f32, y: f32, c: Rgb, a: f32) {
+    use ab_glyph::{Font as _, ScaleFont as _};
     if text.trim().is_empty() {
         return;
     }
-    let f = res.font(key);
     s.set_stroke(None);
     s.set_fill(Some(fill(c, a)));
-    s.draw_text(Point::from_xy(x, y), f, size, text, false, TextDirection::Auto);
+    let prim = key.file();
+    let has = |f: &ab_glyph::FontRef, ch: char| ch.is_whitespace() || ch.is_control() || f.glyph_id(ch).0 != 0;
+    let pf = ab_glyph::FontRef::try_from_slice(prim).ok();
+    if pf.as_ref().is_none_or(|f| text.chars().all(|ch| has(f, ch))) {
+        let f = res.font(key);
+        s.draw_text(Point::from_xy(x, y), f, size, text, false, TextDirection::Auto);
+        return;
+    }
+    let pf = pf.unwrap();
+    // split into runs per font: 0 = the document font, i + 1 = fallback i
+    let fbs: Vec<(Font, Arc<Vec<u8>>)> = res.fallbacks().to_vec();
+    let fb_refs: Vec<Option<ab_glyph::FontRef>> = fbs.iter().map(|(_, b)| ab_glyph::FontRef::try_from_slice(b.as_slice()).ok()).collect();
+    let mut segs: Vec<(usize, String)> = Vec::new();
+    for ch in text.chars() {
+        let idx = if has(&pf, ch) { 0 } else { fb_refs.iter().position(|f| f.as_ref().is_some_and(|f| f.glyph_id(ch).0 != 0)).map(|i| i + 1).unwrap_or(0) };
+        match segs.last_mut() {
+            Some((i, sg)) if *i == idx => sg.push(ch),
+            _ => segs.push((idx, ch.to_string())),
+        }
+    }
+    let mut x = x;
+    for (idx, sg) in segs {
+        let (font, metrics) = if idx == 0 { (res.font(key), Some(&pf)) } else { (fbs[idx - 1].0.clone(), fb_refs[idx - 1].as_ref()) };
+        s.draw_text(Point::from_xy(x, y), font, size, &sg, false, TextDirection::Auto);
+        if let Some(m) = metrics {
+            let sc = m.as_scaled(m.pt_to_px_scale(size).unwrap_or(ab_glyph::PxScale::from(size)));
+            x += sg.chars().map(|ch| sc.h_advance(m.glyph_id(ch))).sum::<f32>();
+        }
+    }
 }
 
 struct Laid {
@@ -184,12 +228,13 @@ fn paint_page(s: &mut Surface, res: &mut Res2, doc: &Document, lay: &DocLayout, 
         }
         if !wm.text.is_empty() {
             let key = FontKey::new(&wm.font, false, false);
-            let tw = crate::raster::text_width(&wm.text, key, wm.size);
+            let wsize = if wm.size.is_finite() { wm.size.clamp(1.0, 1000.0) } else { 72.0 };
+            let tw = crate::raster::text_width(&wm.text, key, wsize);
             let (cx, cy) = (pg.w / 2.0, pg.h / 2.0);
             if wm.diagonal {
                 s.push_transform(&Transform::from_rotate_at(-45.0, cx, cy));
             }
-            draw_str(s, res, &wm.text, key, wm.size, cx - tw / 2.0, cy + wm.size * 0.35, wm.color, wm.opacity.clamp(0.05, 1.0));
+            draw_str(s, res, &wm.text, key, wsize, cx - tw / 2.0, cy + wsize * 0.35, wm.color, wm.opacity.clamp(0.05, 1.0));
             if wm.diagonal {
                 s.pop();
             }
@@ -206,7 +251,7 @@ fn paint_page(s: &mut Surface, res: &mut Res2, doc: &Document, lay: &DocLayout, 
             }
         }
     }
-    for l in lay.lines.iter().filter(|l| l.page == pi) {
+    for (_, l) in lay.lines_on_page(pi) {
         let para = tabref.para(l.story, l.pidx);
         let checked = para.and_then(|p| p.list.as_ref()).map(|li| li.checked).unwrap_or(false)
             && para.and_then(|p| p.list.as_ref()).and_then(|li| doc.lists.get(&li.list)).map(|d| d.kind == ListKind::Check && d.preset != 1).unwrap_or(false);
@@ -284,7 +329,9 @@ fn paint_page(s: &mut Surface, res: &mut Res2, doc: &Document, lay: &DocLayout, 
 }
 
 /// Export all tabs, or one tab; optionally only some 1-based page numbers of the result.
-pub fn write_pages(doc: &Document, measure: &mut MeasureCache, ctx: &egui::Context, tab: Option<usize>, pages: Option<&[usize]>) -> Res<Vec<u8>> {
+/// `scale`: content scale around the page centre (print scaling; 1 = as laid out).
+pub fn write_pages(doc: &Document, measure: &mut MeasureCache, ctx: &egui::Context, tab: Option<usize>, pages: Option<&[usize]>, scale: f32) -> Res<Vec<u8>> {
+    let scale = if scale.is_finite() { scale.clamp(0.1, 4.0) } else { 1.0 };
     let tabs: Vec<usize> = match tab {
         Some(t) => vec![t.min(doc.tabs.len().saturating_sub(1))],
         None => (0..doc.tabs.len()).collect(),
@@ -316,6 +363,17 @@ pub fn write_pages(doc: &Document, measure: &mut MeasureCache, ctx: &egui::Conte
             }
         }
     }
+    // bookmarks: (laid index, name) -> paragraph holding it
+    let mut bookmark_para: HashMap<(usize, String), u64> = HashMap::new();
+    for (li, l) in laid.iter().enumerate() {
+        crate::model::ops::for_each_para(&doc.tabs[l.tab].blocks, &mut |p: &Paragraph| {
+            for r in &p.runs {
+                if let Some(Inline::Bookmark(name)) = r.inline.as_deref() {
+                    bookmark_para.entry((li, name.clone())).or_insert(p.id);
+                }
+            }
+        });
+    }
     let mut res = Res2::default();
     let mut pdf = krilla::Document::new();
     for &(li, pi) in &chosen {
@@ -326,13 +384,28 @@ pub fn write_pages(doc: &Document, measure: &mut MeasureCache, ctx: &egui::Conte
         let mut links = Vec::new();
         {
             let mut s = page.surface();
+            let scaled = (scale - 1.0).abs() > 0.001;
+            if scaled {
+                s.push_transform(&Transform::from_row(scale, 0.0, 0.0, scale, (1.0 - scale) * pg.w / 2.0, (1.0 - scale) * pg.h / 2.0));
+            }
             paint_page(&mut s, &mut res, doc, &l.layout, l.tab, pi, &mut links);
+            if scaled {
+                s.pop();
+            }
             s.finish();
         }
+        let (tx, ty) = ((1.0 - scale) * pg.w / 2.0, (1.0 - scale) * pg.h / 2.0);
+        let sy = |y: f32| y * scale + ty;
         for (r, link) in links {
+            let Some(r) = Rect::from_ltrb(r.left() * scale + tx, sy(r.top()), r.right() * scale + tx, sy(r.bottom())) else { continue };
             let target = if let Some(id) = link.strip_prefix("#heading=").and_then(|v| v.parse::<u64>().ok()) {
                 match heading_pos.get(&id) {
-                    Some((p, y)) => Target::Destination(XyzDestination::new(*p, Point::from_xy(0.0, *y)).into()),
+                    Some((p, y)) => Target::Destination(XyzDestination::new(*p, Point::from_xy(0.0, sy(*y))).into()),
+                    None => continue,
+                }
+            } else if let Some(name) = link.strip_prefix("#bookmark=") {
+                match bookmark_para.get(&(li, name.to_string())).and_then(|id| heading_pos.get(id)) {
+                    Some((p, y)) => Target::Destination(XyzDestination::new(*p, Point::from_xy(0.0, sy(*y))).into()),
                     None => continue,
                 }
             } else if link.starts_with('#') {
@@ -382,7 +455,7 @@ pub fn write_pages(doc: &Document, measure: &mut MeasureCache, ctx: &egui::Conte
 }
 
 pub fn write(doc: &Document, measure: &mut MeasureCache, ctx: &egui::Context) -> Res<Vec<u8>> {
-    write_pages(doc, measure, ctx, None, None)
+    write_pages(doc, measure, ctx, None, None, 1.0)
 }
 
 /// Installed CUPS printers (`lpstat -a`).

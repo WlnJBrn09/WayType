@@ -1,7 +1,7 @@
 //! OpenDocument Text (.odt) import and export.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 
 use super::xml::{esc, parse, El, Node};
 use super::Res;
@@ -207,7 +207,22 @@ impl<'a> W<'a> {
         };
         let behind = if img.wrap == Wrap::Behind { " style:run-through=\"background\"" } else { "" };
         let opacity = if img.opacity < 0.999 { format!(" draw:image-opacity=\"{}%\"", (img.opacity * 100.0).round() as i64) } else { String::new() };
-        let gray = if img.recolor == Recolor::Grayscale { " draw:color-mode=\"greyscale\"" } else { "" };
+        let mut gray = if img.recolor == Recolor::Grayscale { " draw:color-mode=\"greyscale\"".to_string() } else { String::new() };
+        if img.brightness.abs() > 0.001 {
+            gray += &format!(" draw:luminance=\"{}%\"", (img.brightness.clamp(-1.0, 1.0) * 100.0).round() as i64);
+        }
+        if img.contrast.abs() > 0.001 {
+            gray += &format!(" draw:contrast=\"{}%\"", (img.contrast.clamp(-1.0, 1.0) * 100.0).round() as i64);
+        }
+        // crop: ODF clips in lengths of the picture at its own size (96 dpi)
+        let c = img.crop_fracs();
+        if c.iter().any(|v| *v > 0.0001) {
+            let dims = self.doc().images.get(&img.key).and_then(|d| image::ImageReader::new(std::io::Cursor::new(d.bytes.as_slice())).with_guessed_format().ok()?.into_dimensions().ok());
+            if let Some((pw, ph)) = dims {
+                let (w, h) = (pw as f32 * 0.75, ph as f32 * 0.75);
+                gray += &format!(" fo:clip=\"rect({}, {}, {}, {})\"", pt(c[1] * h), pt(c[2] * w), pt(c[3] * h), pt(c[0] * w));
+            }
+        }
         let m = pt(img.margin);
         self.auto += &format!(
             "<style:style style:name=\"{pfx}fr{n}\" style:family=\"graphic\"><style:graphic-properties style:wrap=\"{wrap}\"{behind} fo:margin-left=\"{m}\" fo:margin-right=\"{m}\" fo:margin-top=\"{m}\" fo:margin-bottom=\"{m}\" style:vertical-pos=\"{}\" style:vertical-rel=\"{}\" style:horizontal-pos=\"{}\" style:horizontal-rel=\"paragraph\"{opacity}{gray}/></style:style>",
@@ -301,14 +316,20 @@ impl<'a> W<'a> {
             }
             let Some(cm) = self.doc().comment(*c) else { continue };
             self.n_ann += 1;
-            let mut a = format!("<office:annotation office:name=\"__Annotation__{c}\"><dc:creator>{}</dc:creator><dc:date>{}</dc:date>", esc(&cm.author), esc(&cm.date));
+            let resolved = if cm.resolved { " loext:resolved=\"true\"" } else { "" };
+            let mut a = format!("<office:annotation office:name=\"__Annotation__{c}\"{resolved}><dc:creator>{}</dc:creator><dc:date>{}</dc:date>", esc(&cm.author), esc(&cm.date));
             for l in cm.text.split('\n') {
                 a += &format!("<text:p>{}</text:p>", Self::text_content(l));
             }
-            for r in &cm.replies {
-                a += &format!("<text:p>\u{21B3} {}: {}</text:p>", esc(&r.author), Self::text_content(&r.text));
-            }
             a += "</office:annotation>";
+            // replies: LibreOffice's threaded annotations
+            for (k, r) in cm.replies.iter().enumerate() {
+                a += &format!("<office:annotation office:name=\"__Reply__{c}_{k}\" loext:parent-name=\"__Annotation__{c}\"><dc:creator>{}</dc:creator><dc:date>{}</dc:date>", esc(&r.author), esc(&r.date));
+                for l in r.text.split('\n') {
+                    a += &format!("<text:p>{}</text:p>", Self::text_content(l));
+                }
+                a += "</office:annotation>";
+            }
             out.push_str(&a);
             self.open_comments.push(*c);
         }
@@ -360,7 +381,11 @@ impl<'a> W<'a> {
             Some(Inline::Bookmark(name)) => out.push_str(&format!("<text:bookmark text:name=\"{}\"/>", esc(name))),
             Some(Inline::Equation(src)) => {
                 let st = self.text_style(&CharProps { font: Some("STIX Two Text".into()), italic: Some(true), ..r.props.clone() });
-                out.push_str(&format!("<text:span text:style-name=\"{}\">{}</text:span>", st.unwrap_or_default(), esc(&crate::equation::display_text(src))));
+                let text = esc(&crate::equation::display_text(src));
+                match st {
+                    Some(st) => out.push_str(&format!("<text:span text:style-name=\"{st}\">{text}</text:span>")),
+                    None => out.push_str(&text),
+                }
             }
             Some(Inline::HRule) | Some(Inline::PageBreak) | Some(Inline::ColumnBreak) => {}
         }
@@ -418,7 +443,7 @@ impl<'a> W<'a> {
             self.auto += &format!("<style:style style:name=\"{tn}.C{i}\" style:family=\"table-column\"><style:table-column-properties style:column-width=\"{}\"/></style:style>", pt(*w));
             out.push_str(&format!("<table:table-column table:style-name=\"{tn}.C{i}\"/>"));
         }
-        let border = if t.border_width > 0.0 { format!("{} solid #{}", pt(t.border_width * 0.75), t.border_color.hex().to_lowercase()) } else { "none".into() };
+        let border = if t.border_width > 0.0 { format!("{} solid #{}", pt(t.border_width), t.border_color.hex().to_lowercase()) } else { "none".into() };
         let pinned = t.pinned_header_rows as usize;
         for (r, row) in t.rows.iter().enumerate() {
             if r == 0 && pinned > 0 {
@@ -532,7 +557,12 @@ impl<'a> W<'a> {
                     if *stack.last().unwrap() {
                         out.push_str("</text:list-item>");
                     }
-                    out.push_str("<text:list-item>");
+                    // a ticked checklist item uses the list's "checked" variant
+                    if li.checked && self.doc().lists.get(&li.list).is_some_and(|d| d.kind == ListKind::Check) {
+                        out.push_str(&format!("<text:list-item text:style-override=\"L{}c\">", li.list));
+                    } else {
+                        out.push_str("<text:list-item>");
+                    }
                     *stack.last_mut().unwrap() = true;
                     self.para(out, p, master);
                 }
@@ -590,12 +620,22 @@ impl<'a> W<'a> {
                             (_, 1) => ("a", "."),
                             _ => ("i", "."),
                         };
-                        let disp = if def.preset == 5 { format!(" text:display-levels=\"{l}\"") } else { String::new() };
+                        let mut disp = if def.preset == 5 { format!(" text:display-levels=\"{l}\"") } else { String::new() };
+                        if let (1, Some(st)) = (l, def.start) {
+                            disp += &format!(" text:start-value=\"{st}\"");
+                        }
                         s += &format!("<text:list-level-style-number text:level=\"{l}\" style:num-suffix=\"{suf}\" style:num-format=\"{fmt}\"{disp}>{ind}</text:list-level-style-number>");
                     }
                 }
             }
             s += "</text:list-style>";
+            if def.kind == ListKind::Check {
+                s += &format!("<text:list-style style:name=\"L{id}c\">");
+                for l in 1..=10u8 {
+                    s += &format!("<text:list-level-style-bullet text:level=\"{l}\" text:bullet-char=\"☑\"><style:list-level-properties text:list-level-position-and-space-mode=\"label-alignment\"><style:list-level-label-alignment text:label-followed-by=\"listtab\" text:list-tab-stop-position=\"{0}\" fo:text-indent=\"-18pt\" fo:margin-left=\"{0}\"/></style:list-level-properties></text:list-level-style-bullet>", pt(36.0 * l as f32));
+                }
+                s += "</text:list-style>";
+            }
         }
         s
     }
@@ -643,25 +683,6 @@ pub fn write(doc: &Document) -> Res<Vec<u8>> {
             mp_n += 1;
             let name = format!("MP{mp_n}");
             let (pw, ph) = sec.page_wh();
-            let hdr_h = (sec.margins.top - sec.header_margin).max(0.0);
-            let ftr_h = (sec.margins.bottom - sec.footer_margin).max(0.0);
-            page_layouts += &format!(
-                "<style:page-layout style:name=\"pm{mp_n}\"><style:page-layout-properties fo:page-width=\"{}\" fo:page-height=\"{}\" style:print-orientation=\"{}\" fo:margin-top=\"{}\" fo:margin-bottom=\"{}\" fo:margin-left=\"{}\" fo:margin-right=\"{}\"{}{}><style:columns fo:column-count=\"{}\" fo:column-gap=\"{}\"/></style:page-layout-properties><style:header-style><style:header-footer-properties fo:min-height=\"0pt\" fo:margin-bottom=\"{}\"/></style:header-style><style:footer-style><style:header-footer-properties fo:min-height=\"0pt\" fo:margin-top=\"{}\"/></style:footer-style></style:page-layout>",
-                pt(pw),
-                pt(ph),
-                if sec.landscape { "landscape" } else { "portrait" },
-                pt(sec.header_margin),
-                pt(sec.footer_margin),
-                pt(sec.margins.left),
-                pt(sec.margins.right),
-                if doc.page_color != Rgb::WHITE { format!(" fo:background-color=\"#{}\"", doc.page_color.hex().to_lowercase()) } else { String::new() },
-                if let Some(s) = sec.page_start { format!(" style:first-page-number=\"{s}\"") } else { String::new() },
-                sec.columns.max(1),
-                pt(sec.column_gap),
-                pt(hdr_h.max(0.0) - 0.0),
-                pt(ftr_h.max(0.0))
-            );
-            let mut hf = String::new();
             // linked headers inherit from the previous section
             let resolve = |header: bool, kind: HfKind| -> Option<HeaderFooter> {
                 let secs = tab.sections();
@@ -679,16 +700,50 @@ pub fn write(doc: &Document) -> Res<Vec<u8>> {
                 }
                 None
             };
+            // [footer, header]
+            let hdr = [resolve(false, HfKind::Default), resolve(true, HfKind::Default)];
+            let has_h = hdr[1].is_some() || (sec.different_first && resolve(true, HfKind::First).is_some());
+            let has_f = hdr[0].is_some() || (sec.different_first && resolve(false, HfKind::First).is_some());
+            // ODF page margins run to the header/footer when there is one, else to the body
+            let (m_top, m_bottom) = (if has_h { sec.header_margin } else { sec.margins.top }, if has_f { sec.footer_margin } else { sec.margins.bottom });
+            let hdr_h = (sec.margins.top - sec.header_margin).max(0.0);
+            let ftr_h = (sec.margins.bottom - sec.footer_margin).max(0.0);
+            page_layouts += &format!(
+                "<style:page-layout style:name=\"pm{mp_n}\"><style:page-layout-properties fo:page-width=\"{}\" fo:page-height=\"{}\" style:print-orientation=\"{}\" fo:margin-top=\"{}\" fo:margin-bottom=\"{}\" fo:margin-left=\"{}\" fo:margin-right=\"{}\"{}{}><style:columns fo:column-count=\"{}\" fo:column-gap=\"{}\"/></style:page-layout-properties><style:header-style><style:header-footer-properties fo:min-height=\"0pt\" fo:margin-bottom=\"{}\"/></style:header-style><style:footer-style><style:header-footer-properties fo:min-height=\"0pt\" fo:margin-top=\"{}\"/></style:footer-style></style:page-layout>",
+                pt(pw),
+                pt(ph),
+                if sec.landscape { "landscape" } else { "portrait" },
+                pt(m_top),
+                pt(m_bottom),
+                pt(sec.margins.left),
+                pt(sec.margins.right),
+                if doc.page_color != Rgb::WHITE { format!(" fo:background-color=\"#{}\"", doc.page_color.hex().to_lowercase()) } else { String::new() },
+                if let Some(s) = sec.page_start { format!(" style:first-page-number=\"{s}\"") } else { String::new() },
+                sec.columns.max(1),
+                pt(sec.column_gap),
+                pt(hdr_h.max(0.0) - 0.0),
+                pt(ftr_h.max(0.0))
+            );
+            let mut hf = String::new();
+            // comment ranges can't run from one header/footer into another
+            let close = |hw: &mut W, c: &mut String| {
+                for id in std::mem::take(&mut hw.open_comments) {
+                    *c += &format!("<office:annotation-end office:name=\"__Annotation__{id}\"/>");
+                }
+                *c = fix_trailing_annotation_ends(std::mem::take(c));
+            };
             for (header, tag) in [(true, "header"), (false, "footer")] {
-                if let Some(h) = resolve(header, HfKind::Default) {
+                if let Some(h) = &hdr[header as usize] {
                     let mut c = String::new();
                     hw.blocks(&mut c, &h.blocks);
+                    close(&mut hw, &mut c);
                     hf += &format!("<style:{tag}>{c}</style:{tag}>");
                 }
                 if sec.different_first {
                     let mut c = String::new();
                     if let Some(h) = resolve(header, HfKind::First) {
                         hw.blocks(&mut c, &h.blocks);
+                        close(&mut hw, &mut c);
                     } else {
                         c.push_str("<text:p/>");
                     }
@@ -815,13 +870,19 @@ struct Rd<'a> {
     files: &'a HashMap<String, Vec<u8>>,
     doc: Document,
     styles: HashMap<String, OStyle>,
-    list_styles: HashMap<String, (ListKind, u8)>,
+    list_styles: HashMap<String, (ListKind, u8, Option<u32>)>,
     list_ids: HashMap<String, u32>,
     default_tp: Option<El>,
     default_pp: Option<El>,
     masters: HashMap<String, (Section, Option<String>)>,
     open_comments: Vec<u32>,
     ann_names: HashMap<String, u32>,
+    /// names of annotations that have an `annotation-end` (range comments)
+    ann_ends: std::collections::HashSet<String>,
+    /// point comments waiting for the next run
+    point_comments: std::cell::RefCell<Vec<u32>>,
+    /// list styles whose bullet is a ticked box
+    checked_styles: std::collections::HashSet<String>,
     bm_para: HashMap<String, u64>,
     cur_para: u64,
     footnotes: BTreeMap<u32, Vec<Block>>,
@@ -941,11 +1002,14 @@ impl<'a> Rd<'a> {
                         let v = match first {
                             Some(l) if l.is("list-level-style-bullet") => {
                                 let ch = l.attr("text:bullet-char").unwrap_or("\u{2022}");
+                                if ["\u{2611}", "\u{2612}"].contains(&ch) {
+                                    self.checked_styles.insert(name.clone());
+                                }
                                 if ["\u{2610}", "\u{2611}", "\u{2612}", "\u{25A1}"].contains(&ch) {
-                                    (ListKind::Check, 0)
+                                    (ListKind::Check, 0, None)
                                 } else {
                                     let p = crate::layout::BULLET_PRESETS.iter().position(|ps| ps[0] == ch).unwrap_or(if ch == "-" || ch == "\u{2013}" { 6 } else { 0 });
-                                    (ListKind::Bullet, p as u8)
+                                    (ListKind::Bullet, p as u8, None)
                                 }
                             }
                             Some(l) if l.is("list-level-style-number") => {
@@ -959,9 +1023,10 @@ impl<'a> Rd<'a> {
                                     ("I", _) => 4,
                                     _ => 0,
                                 };
-                                (ListKind::Numbered, p)
+                                let start = l.attr("text:start-value").and_then(|v| v.parse::<u32>().ok()).filter(|s| *s != 1);
+                                (ListKind::Numbered, p, start)
                             }
-                            _ => (ListKind::Bullet, 0),
+                            _ => (ListKind::Bullet, 0, None),
                         };
                         self.list_styles.insert(name, v);
                     }
@@ -1043,13 +1108,16 @@ impl<'a> Rd<'a> {
                 "list" => {
                     let style = e.attr("text:style-name").map(|s| s.to_string());
                     let (lid, lvl) = match (list, &style) {
-                        (Some((id, l)), _) => (id, l + 1),
+                        (Some((id, l)), _) => (id, l.saturating_add(1)),
                         (None, Some(st)) => {
                             let id = match self.list_ids.get(st) {
                                 Some(id) => *id,
                                 None => {
-                                    let (k, p) = self.list_styles.get(st).copied().unwrap_or((ListKind::Bullet, 0));
+                                    let (k, p, start) = self.list_styles.get(st).copied().unwrap_or((ListKind::Bullet, 0, None));
                                     let id = self.doc.new_list(k, p);
+                                    if let Some(d) = self.doc.lists.get_mut(&id) {
+                                        d.start = start;
+                                    }
                                     self.list_ids.insert(st.clone(), id);
                                     id
                                 }
@@ -1059,7 +1127,15 @@ impl<'a> Rd<'a> {
                         (None, None) => (self.doc.new_list(ListKind::Bullet, 0), 0),
                     };
                     for item in e.elems().filter(|i| i.is("list-item") || i.is("list-header")) {
+                        let before = out.len();
                         self.blocks(item, out, Some((lid, lvl)));
+                        if item.attr("text:style-override").is_some_and(|s| self.checked_styles.contains(s)) {
+                            if let Some(Block::Para(p)) = out[before..].iter_mut().find(|b| matches!(b, Block::Para(p) if p.list.is_some())) {
+                                if let Some(li) = &mut p.list {
+                                    li.checked = true;
+                                }
+                            }
+                        }
                     }
                 }
                 "table" => {
@@ -1095,7 +1171,9 @@ impl<'a> Rd<'a> {
         let (bc, bp) = self.resolved(&self.builtin(sid));
         let extra_c = diff_char(&sc, &bc);
         p.props = diff_para(&sp, &bp);
-        if let Some(m) = self.chain(&sname).iter().rev().find_map(|s| s.master.clone()) {
+        // a master page on the paragraph's own (automatic) style starts a new page; one on
+        // a shared named style would otherwise break before every paragraph using it
+        if let Some(m) = self.chain(&sname).first().and_then(|s| s.master.clone()) {
             self.pending_master = Some(m);
         }
         if let Some((lid, lvl)) = list {
@@ -1105,6 +1183,10 @@ impl<'a> Rd<'a> {
         }
         p.mark = extra_c.clone();
         self.cur_para = p.id;
+        // a column break before the paragraph (how breaks inside a paragraph are written)
+        if self.chain(&sname).iter().find_map(|s| s.pp.as_ref().and_then(|pp| pp.attr("fo:break-before"))) == Some("column") {
+            self.push_obj(&mut p, Inline::ColumnBreak, &extra_c, &None);
+        }
         self.content(e, &mut p, &extra_c, None);
         p.normalize();
         if let Some(m) = self.pending_master.take() {
@@ -1132,20 +1214,43 @@ impl<'a> Rd<'a> {
         if t.is_empty() {
             return;
         }
-        p.runs.push(Run { text: t.to_string(), props: props.clone(), link: link.clone(), inline: None, comments: self.open_comments.clone(), rev: None });
+        p.runs.push(Run { text: t.to_string(), props: props.clone(), link: link.clone(), inline: None, comments: self.run_comments(), rev: None });
+    }
+
+    fn run_comments(&self) -> Vec<u32> {
+        let mut c = self.open_comments.clone();
+        for id in self.point_comments.borrow_mut().drain(..) {
+            if !c.contains(&id) {
+                c.push(id);
+            }
+        }
+        c
     }
 
     fn push_obj(&self, p: &mut Paragraph, i: Inline, props: &CharProps, link: &Option<String>) {
-        p.runs.push(Run { text: OBJ.to_string(), props: props.clone(), link: link.clone(), inline: Some(Box::new(i)), comments: self.open_comments.clone(), rev: None });
+        p.runs.push(Run { text: OBJ.to_string(), props: props.clone(), link: link.clone(), inline: Some(Box::new(i)), comments: self.run_comments(), rev: None });
     }
 
     fn content(&mut self, el: &El, p: &mut Paragraph, props: &CharProps, link: Option<String>) {
         for n in &el.children {
             match n {
                 Node::Text(t) => {
-                    // collapse XML whitespace like ODF does
-                    let t = t.replace(['\n', '\r'], " ");
-                    self.push_text(p, &t, props, &link);
+                    // collapse XML whitespace like ODF does: runs of white space are one
+                    // space, and none at the start of a paragraph
+                    let mut s = String::with_capacity(t.len());
+                    let mut prev_ws = p.runs.last().map(|r| r.text.ends_with(' ') && r.inline.is_none()).unwrap_or(true);
+                    for ch in t.chars() {
+                        if matches!(ch, ' ' | '\t' | '\n' | '\r') {
+                            if !prev_ws {
+                                s.push(' ');
+                            }
+                            prev_ws = true;
+                        } else {
+                            s.push(ch);
+                            prev_ws = false;
+                        }
+                    }
+                    self.push_text(p, &s, props, &link);
                 }
                 Node::El(e) => match e.local() {
                     "span" => {
@@ -1165,8 +1270,8 @@ impl<'a> Rd<'a> {
                         self.content(e, p, props, Some(l));
                     }
                     "s" => {
-                        let n = e.attr_f("text:c").unwrap_or(1.0) as usize;
-                        self.push_text(p, &" ".repeat(n.max(1)), props, &link);
+                        let n = e.attr_f("text:c").unwrap_or(1.0).clamp(1.0, 4096.0) as usize;
+                        self.push_text(p, &" ".repeat(n), props, &link);
                     }
                     "tab" => self.push_text(p, "\t", props, &link),
                     "line-break" => self.push_text(p, "\u{b}", props, &link),
@@ -1199,16 +1304,32 @@ impl<'a> Rd<'a> {
                         self.push_obj(p, Inline::FootnoteRef(n), &fp, &link);
                     }
                     "annotation" => {
-                        let id = self.doc.next_comment;
-                        self.doc.next_comment += 1;
                         let author = e.child("creator").map(|c| c.text()).unwrap_or_default();
                         let date = e.child("date").map(|c| c.text()).unwrap_or_default();
                         let text = e.kids("p").map(|p| p.text()).collect::<Vec<_>>().join("\n");
-                        self.doc.comments.push(Comment { id, author, date, text, replies: vec![], resolved: false, quote: String::new() });
-                        if let Some(n) = e.attr("office:name") {
-                            self.ann_names.insert(n.to_string(), id);
+                        // a reply (LibreOffice): goes into its parent's thread
+                        if let Some(parent) = e.attr("loext:parent-name").and_then(|n| self.ann_names.get(n)).copied() {
+                            if let Some(c) = self.doc.comments.iter_mut().find(|c| c.id == parent) {
+                                c.replies.push(CommentReply { author, date, text });
+                                continue;
+                            }
                         }
-                        self.open_comments.push(id);
+                        let id = self.doc.next_comment;
+                        self.doc.next_comment += 1;
+                        let resolved = e.attr("loext:resolved") == Some("true");
+                        self.doc.comments.push(Comment { id, author, date, text, replies: vec![], resolved, quote: String::new() });
+                        let name = e.attr("office:name").map(|n| n.to_string());
+                        if let Some(n) = &name {
+                            self.ann_names.insert(n.clone(), id);
+                        }
+                        if name.is_some_and(|n| self.ann_ends.contains(&n)) {
+                            self.open_comments.push(id);
+                        } else if let Some(last) = p.runs.last_mut() {
+                            // a comment at a point: anchor it to the text just before
+                            last.comments.push(id);
+                        } else {
+                            self.point_comments.borrow_mut().push(id);
+                        }
                     }
                     "annotation-end" => {
                         if let Some(id) = e.attr("office:name").and_then(|n| self.ann_names.get(n)).copied() {
@@ -1221,6 +1342,23 @@ impl<'a> Rd<'a> {
                                 let w = e.attr("svg:width").and_then(length).unwrap_or(pw as f32 * 0.75);
                                 let h = e.attr("svg:height").and_then(length).unwrap_or(ph as f32 * 0.75);
                                 let mut o = ImageObj::new(key, w, h);
+                                let gp = e.attr("draw:style-name").and_then(|s| self.styles.get(s)).and_then(|s| s.graphic.clone());
+                                if let Some(g) = &gp {
+                                    let pct = |k: &str| g.attr(k).and_then(|v| v.trim_end_matches('%').parse::<f32>().ok()).filter(|v| v.is_finite()).map(|v| (v / 100.0).clamp(-1.0, 1.0));
+                                    o.brightness = pct("draw:luminance").unwrap_or(0.0);
+                                    o.contrast = pct("draw:contrast").unwrap_or(0.0);
+                                    if g.attr("draw:color-mode") == Some("greyscale") {
+                                        o.recolor = Recolor::Grayscale;
+                                    }
+                                    if let Some(r) = g.attr("fo:clip").and_then(|v| v.trim().strip_prefix("rect(")).and_then(|v| v.strip_suffix(')')) {
+                                        let v: Vec<f32> = r.split([',', ' ']).filter(|s| !s.is_empty()).map(|s| length(s).unwrap_or(0.0)).collect();
+                                        if v.len() == 4 && pw > 0 && ph > 0 {
+                                            let (iw, ih) = (pw as f32 * 0.75, ph as f32 * 0.75);
+                                            o.crop = [v[3] / iw, v[0] / ih, v[1] / iw, v[2] / ih];
+                                            o.crop = o.crop_fracs();
+                                        }
+                                    }
+                                }
                                 o.alt_title = e.child("title").map(|t| t.text()).unwrap_or_default();
                                 o.alt_text = e.child("desc").map(|t| t.text()).unwrap_or_default();
                                 if e.attr("text:anchor-type").map(|a| a != "as-char").unwrap_or(false) {
@@ -1296,7 +1434,15 @@ impl<'a> Rd<'a> {
         fn rows_of<'x>(e: &'x El, header: bool, out: &mut Vec<(&'x El, bool)>) {
             for c in e.elems() {
                 match c.local() {
-                    "table-row" => out.push((c, header)),
+                    "table-row" => {
+                        let rep = c.attr_f("table:number-rows-repeated").unwrap_or(1.0).clamp(1.0, 1000.0) as usize;
+                        for _ in 0..rep {
+                            if out.len() >= 5000 {
+                                return;
+                            }
+                            out.push((c, header));
+                        }
+                    }
                     "table-header-rows" => rows_of(c, true, out),
                     "table-rows" | "table-row-group" => rows_of(c, header, out),
                     _ => {}
@@ -1304,7 +1450,23 @@ impl<'a> Rd<'a> {
             }
         }
         rows_of(t, false, &mut rows);
-        let ncols = widths.len().max(rows.iter().map(|(r, _)| r.elems().filter(|c| c.is("table-cell") || c.is("covered-table-cell")).map(|c| c.attr_f("table:number-columns-repeated").unwrap_or(1.0) as usize).sum::<usize>()).max().unwrap_or(1)).max(1);
+        // columns a row reaches, counting spans that have no covered cells written out
+        let row_w = |r: &El| {
+            let (mut pos, mut end) = (0usize, 0usize);
+            for c in r.elems().filter(|c| c.is("table-cell") || c.is("covered-table-cell")) {
+                let rep = c.attr_f("table:number-columns-repeated").unwrap_or(1.0).clamp(1.0, 64.0) as usize;
+                let span = c.attr_f("table:number-columns-spanned").unwrap_or(1.0).clamp(1.0, 64.0) as usize;
+                for _ in 0..rep {
+                    end = end.max(pos + if c.is("table-cell") { span } else { 1 });
+                    pos += 1;
+                }
+                if pos > 64 {
+                    break;
+                }
+            }
+            end
+        };
+        let ncols = widths.len().max(rows.iter().map(|(r, _)| row_w(r)).max().unwrap_or(1)).clamp(1, 64);
         let total: f32 = widths.iter().sum();
         if total < 10.0 {
             widths = vec![468.0 / ncols as f32; ncols];
@@ -1323,6 +1485,12 @@ impl<'a> Rd<'a> {
             for cell in row.elems() {
                 let rep = cell.attr_f("table:number-columns-repeated").unwrap_or(1.0).max(1.0) as usize;
                 for _ in 0..rep.min(64) {
+                    if cell.is("table-cell") {
+                        // skip places a span already covers (when covered cells weren't written)
+                        while c < ncols && tb.rows[r].cells[c].covered {
+                            c += 1;
+                        }
+                    }
                     if c >= ncols {
                         break;
                     }
@@ -1335,10 +1503,21 @@ impl<'a> Rd<'a> {
                             out.push(Block::Para(Paragraph::new(StyleId::Normal)));
                         }
                         let cp = cell.attr("table:style-name").and_then(|s| self.styles.get(s)).and_then(|s| s.cell.clone());
+                        let nrows = tb.rows.len();
+                        tb.rows[r].cells[c].blocks = out;
+                        let cs = (cell.attr_f("table:number-columns-spanned").unwrap_or(1.0).max(1.0) as usize).min(ncols - c);
+                        let rs = (cell.attr_f("table:number-rows-spanned").unwrap_or(1.0).max(1.0) as usize).min(nrows - r);
                         let target = &mut tb.rows[r].cells[c];
-                        target.blocks = out;
-                        target.col_span = cell.attr_f("table:number-columns-spanned").unwrap_or(1.0).max(1.0) as u16;
-                        target.row_span = cell.attr_f("table:number-rows-spanned").unwrap_or(1.0).max(1.0) as u16;
+                        target.col_span = cs as u16;
+                        target.row_span = rs as u16;
+                        for rr in r..r + rs {
+                            for cc in c..c + cs {
+                                if (rr, cc) != (r, c) {
+                                    tb.rows[rr].cells[cc].covered = true;
+                                }
+                            }
+                        }
+                        let target = &mut tb.rows[r].cells[c];
                         if let Some(cp) = cp {
                             target.bg = color(cp.attr("fo:background-color")).filter(|c| *c != Rgb::WHITE);
                             target.v_align = match cp.attr("style:vertical-align") {
@@ -1355,7 +1534,7 @@ impl<'a> Rd<'a> {
                                     let mut col = Rgb::BLACK;
                                     for part in b.split_whitespace() {
                                         if let Some(l) = length(part) {
-                                            w = l / 0.75;
+                                            w = l;
                                         } else if let Some(cc) = Rgb::from_hex(part) {
                                             col = cc;
                                         }
@@ -1416,6 +1595,7 @@ impl<'a> Rd<'a> {
                         let extra = fh.and_then(|h| h.attr("fo:min-height").and_then(length)).unwrap_or(0.0) + fh.and_then(|h| h.attr("fo:margin-top").and_then(length)).unwrap_or(0.0);
                         sec.margins.bottom = bottom + extra.max(14.0);
                     }
+                    sec.page_start = pp.attr_f("style:first-page-number").filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.min(1e6) as u32);
                     if let Some(c) = pp.child("columns") {
                         sec.columns = c.attr_f("fo:column-count").map(|v| v as u8).unwrap_or(1).clamp(1, 3);
                         sec.column_gap = c.attr("fo:column-gap").and_then(length).unwrap_or(36.0);
@@ -1451,20 +1631,9 @@ impl<'a> Rd<'a> {
 }
 
 pub fn read(bytes: &[u8]) -> Res<Document> {
-    let mut a = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("Not a valid .odt file ({e})"))?;
-    let mut files = HashMap::new();
-    for i in 0..a.len() {
-        let mut f = a.by_index(i).map_err(|e| e.to_string())?;
-        if f.is_dir() {
-            continue;
-        }
-        let mut v = Vec::new();
-        f.read_to_end(&mut v).map_err(|e| e.to_string())?;
-        let name = f.name().map(|n| n.to_string()).unwrap_or_default();
-        files.insert(name.to_lowercase(), v);
-    }
-    let content = parse(&String::from_utf8_lossy(files.get("content.xml").ok_or("This .odt has no content.")?))?;
-    let styles = files.get("styles.xml").and_then(|b| parse(&String::from_utf8_lossy(b)).ok());
+    let files = crate::io::xml::unzip(bytes, ".odt")?;
+    let content = parse(&crate::io::xml::decode(files.get("content.xml").ok_or("This .odt has no content.")?))?;
+    let styles = files.get("styles.xml").and_then(|b| parse(&crate::io::xml::decode(b)).ok());
     let mut rd = Rd {
         files: &files,
         doc: Document::new(),
@@ -1476,6 +1645,13 @@ pub fn read(bytes: &[u8]) -> Res<Document> {
         masters: HashMap::new(),
         open_comments: Vec::new(),
         ann_names: HashMap::new(),
+        ann_ends: {
+            let mut v = Vec::new();
+            content.find_all("annotation-end", &mut v);
+            v.iter().filter_map(|e| e.attr("office:name")).map(|s| s.to_string()).collect()
+        },
+        point_comments: Default::default(),
+        checked_styles: Default::default(),
         bm_para: HashMap::new(),
         cur_para: 0,
         footnotes: BTreeMap::new(),
@@ -1509,7 +1685,7 @@ pub fn read(bytes: &[u8]) -> Res<Document> {
     if let Some(s) = &styles {
         rd.load_masters(s);
     }
-    if let Some((sec, _)) = rd.masters.get("Standard").cloned().or_else(|| rd.masters.values().next().cloned()) {
+    if let Some((sec, _)) = rd.masters.get("Standard").cloned().or_else(|| rd.masters.iter().min_by(|a, b| a.0.cmp(b.0)).map(|(_, v)| v.clone())) {
         rd.doc.tabs[0].first_section = sec;
     }
     let text = content.child("body").and_then(|b| b.child("text")).ok_or("This .odt has no text body.")?;
@@ -1534,7 +1710,7 @@ pub fn read(bytes: &[u8]) -> Res<Document> {
     let mut doc = rd.doc;
     doc.tabs[0].blocks = blocks;
     doc.tabs[0].footnotes = rd.footnotes;
-    if let Some(m) = files.get("meta.xml").and_then(|b| parse(&String::from_utf8_lossy(b)).ok()) {
+    if let Some(m) = files.get("meta.xml").and_then(|b| parse(&crate::io::xml::decode(b)).ok()) {
         if let Some(t) = m.find("title").map(|t| t.text()) {
             if !t.trim().is_empty() {
                 doc.title = t.trim().to_string();
@@ -1571,5 +1747,63 @@ mod tests {
         assert_eq!(ps[3].list.as_ref().map(|l| l.level), Some(1));
         assert!(r.tabs[0].blocks.iter().any(|b| matches!(b, Block::Table(t) if t.ncols() == 3 && t.rows[1].cells[2].plain_text() == "C")));
         assert_eq!(r.title, "ODT test");
+    }
+
+    #[test]
+    fn odt_round_trip_details() {
+        let mut d = Document::new();
+        let list = d.new_list(ListKind::Check, 0);
+        let mut done = Paragraph::with_text(StyleId::Normal, "done");
+        done.list = Some(ListItem { list, level: 0, checked: true });
+        let mut todo = Paragraph::with_text(StyleId::Normal, "todo");
+        todo.list = Some(ListItem { list, level: 0, checked: false });
+        let mut c = Paragraph::with_text(StyleId::Normal, "commented");
+        c.runs[0].comments = vec![1];
+        d.comments.push(Comment { id: 1, author: "A".into(), date: "2026-01-02T03:04:05Z".into(), text: "note".into(), replies: vec![CommentReply { author: "B".into(), date: String::new(), text: "reply".into() }], resolved: true, quote: String::new() });
+        d.next_comment = 2;
+        let mut t = Table::new(2, 3, 300.0);
+        t.rows[0].cells[0].col_span = 2;
+        t.rows[0].cells[1].covered = true;
+        t.border_width = 2.0;
+        d.tabs[0].first_section.page_start = Some(5);
+        d.tabs[0].first_section.margins.top = 100.0;
+        d.tabs[0].blocks = vec![Block::Para(done), Block::Para(todo), Block::Para(c), Block::Table(t), Block::Para(Paragraph::new(StyleId::Normal))];
+        let r = read(&write(&d).unwrap()).unwrap();
+        let ps: Vec<&Paragraph> = r.tabs[0].blocks.iter().filter_map(|b| b.as_para()).collect();
+        assert_eq!(ps[0].list.as_ref().map(|l| l.checked), Some(true));
+        assert_eq!(ps[1].list.as_ref().map(|l| l.checked), Some(false));
+        assert_eq!(r.comments.len(), 1);
+        assert_eq!(r.comments[0].replies.len(), 1);
+        assert!(r.comments[0].resolved);
+        assert!(ps[2].runs.iter().any(|run| run.comments.contains(&r.comments[0].id)));
+        let s = &r.tabs[0].first_section;
+        assert_eq!(s.page_start, Some(5));
+        assert!((s.margins.top - 100.0).abs() < 0.1, "{}", s.margins.top);
+        let t = r.tabs[0].blocks.iter().find_map(|b| if let Block::Table(t) = b { Some(t) } else { None }).unwrap();
+        assert_eq!(t.rows[0].cells[0].col_span, 2);
+        assert!(t.rows[0].cells[1].covered);
+        assert!((t.border_width - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn point_annotation_and_whitespace() {
+        let content = r#"<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><office:body><office:text>
+            <text:p>
+                Alpha<office:annotation><dc:creator>X</dc:creator><text:p>pt</text:p></office:annotation> beta
+            </text:p>
+            <text:p>gamma</text:p>
+        </office:text></office:body></office:document-content>"#;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            z.start_file("content.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(content.as_bytes()).unwrap();
+            z.finish().unwrap();
+        }
+        let r = read(buf.get_ref()).unwrap();
+        let ps: Vec<&Paragraph> = r.tabs[0].blocks.iter().filter_map(|b| b.as_para()).collect();
+        assert_eq!(ps[0].plain_text().trim_end(), "Alpha beta");
+        // the point comment doesn't spread to later text
+        assert!(ps[1].runs.iter().all(|run| run.comments.is_empty()));
     }
 }

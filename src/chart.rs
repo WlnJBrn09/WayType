@@ -143,15 +143,18 @@ impl ChartSpec {
         self.slice_colors.get(i).copied().unwrap_or(PALETTE[i % PALETTE.len()])
     }
 
-    /// Render to a pixmap of the given pixel size.
+    /// Render to a pixmap of the given pixel size (at least 16x16).
     pub fn render(&self, w: u32, h: u32) -> Pixmap {
-        let mut pm = Pixmap::new(w.max(16), h.max(16)).unwrap();
+        let (w, h) = (w.clamp(16, 16_384), h.clamp(16, 16_384));
+        let mut pm = Pixmap::new(w, h).unwrap();
         let s = w as f32 / 600.0; // design units: 600 wide
         fill_rect(&mut pm, 0.0, 0.0, w as f32, h as f32, self.background, 1.0);
         if let Some(b) = self.border {
-            let mut pb = PathBuilder::new();
-            pb.push_rect(tiny_skia::Rect::from_xywh(0.5, 0.5, w as f32 - 1.0, h as f32 - 1.0).unwrap());
-            stroke_path(&mut pm, pb, b, 1.0, false);
+            if let Some(rect) = tiny_skia::Rect::from_xywh(0.5, 0.5, w as f32 - 1.0, h as f32 - 1.0) {
+                let mut pb = PathBuilder::new();
+                pb.push_rect(rect);
+                stroke_path(&mut pm, pb, b, 1.0, false);
+            }
         }
         let fam = family_index(&self.font);
         let font = FontKey { fam, bold: false, italic: false };
@@ -218,7 +221,7 @@ impl ChartSpec {
 
     #[allow(clippy::too_many_arguments)]
     fn render_pie(&self, pm: &mut Pixmap, l: f32, t: f32, r: f32, b: f32, s: f32, font: FontKey, lfont: FontKey) {
-        let values: Vec<f64> = self.series.first().map(|se| se.values.clone()).unwrap_or_default();
+        let values: Vec<f64> = self.series.first().map(|se| se.values.iter().map(|v| if v.is_finite() { v.clamp(-MAX_VALUE, MAX_VALUE) } else { 0.0 }).collect()).unwrap_or_default();
         let total: f64 = values.iter().map(|v| v.max(0.0)).sum();
         if total <= 0.0 {
             return;
@@ -320,22 +323,33 @@ impl ChartSpec {
     fn render_xy(&self, pm: &mut Pixmap, l: f32, t: f32, r: f32, b: f32, s: f32, font: FontKey) {
         let n = self.categories.len().max(1);
         let ns = self.series.len().max(1);
+        // values from files may be anything: keep them finite and far from overflow
+        let val = |se: &Series, i: usize| -> f64 {
+            let v = se.values.get(i).copied().unwrap_or(0.0);
+            if v.is_finite() { v.clamp(-MAX_VALUE, MAX_VALUE) } else { 0.0 }
+        };
         let mut maxv: f64 = 0.0;
         let mut minv: f64 = 0.0;
         for i in 0..n {
             if self.stacked {
-                let sum: f64 = self.series.iter().map(|se| se.values.get(i).copied().unwrap_or(0.0).max(0.0)).sum();
-                maxv = maxv.max(sum);
+                // positive values stack up from zero, negative ones down
+                let pos: f64 = self.series.iter().map(|se| val(se, i).max(0.0)).sum();
+                let neg: f64 = self.series.iter().map(|se| val(se, i).min(0.0)).sum();
+                maxv = maxv.max(pos);
+                minv = minv.min(neg);
             } else {
                 for se in &self.series {
-                    let v = se.values.get(i).copied().unwrap_or(0.0);
+                    let v = val(se, i);
                     maxv = maxv.max(v);
                     minv = minv.min(v);
                 }
             }
         }
-        let (step, top) = nice_scale(maxv.max(1e-9));
-        let bottom_v = if minv < 0.0 { -nice_scale(-minv).1 } else { 0.0 };
+        // one step size for both sides of zero, from the larger extent
+        let extent = maxv.max(-minv);
+        let step = nice_scale(if extent > 0.0 { extent } else { 1.0 }).0;
+        let top = if maxv > 0.0 || minv >= 0.0 { ((maxv / step).ceil() * step).max(if minv >= 0.0 { step } else { 0.0 }) } else { 0.0 };
+        let bottom_v = if minv < 0.0 { (minv / step).floor() * step } else { 0.0 };
         let fs = 10.5 * s;
         let gray = Rgb(0x75, 0x75, 0x75);
         let horizontal = self.kind == ChartKind::Bar;
@@ -351,9 +365,10 @@ impl ChartSpec {
         let pb_ = b - fs * 2.0 - if self.x_title.is_empty() { 0.0 } else { 16.0 * s };
         let (pt, pr) = (t + 8.0 * s, r - 6.0 * s);
         let span = (top - bottom_v).max(1e-9);
-        // grid + value axis
-        let mut v = bottom_v;
-        while v <= top + step * 0.01 {
+        // grid + value axis (a bounded number of ticks, whatever the values)
+        let ticks = (((top - bottom_v) / step).round().max(0.0) as usize).min(100);
+        for ti in 0..=ticks {
+            let v = bottom_v + step * ti as f64;
             let f = ((v - bottom_v) / span) as f32;
             if horizontal {
                 let x = pl + f * (pr - pl);
@@ -368,12 +383,12 @@ impl ChartSpec {
                 }
                 draw_text_aligned(pm, &fmt_value(v), font, fs, pl - 6.0 * s, y + fs * 0.35, gray, HAlign::Right);
             }
-            v += step;
         }
         let zero_f = ((0.0 - bottom_v) / span) as f32;
         let band = if horizontal { (pb_ - pt) / n as f32 } else { (pr - pl) / n as f32 };
         let mut stack = vec![0.0f64; n];
-        let mut line_pts: Vec<Vec<(f32, f32)>> = vec![vec![]; ns];
+        let mut stack_neg = vec![0.0f64; n];
+        let mut line_pts: Vec<Vec<(f32, f32)>> = vec![vec![]; self.series.len()];
         for i in 0..n {
             let label = self.categories.get(i).cloned().unwrap_or_default();
             if horizontal {
@@ -384,11 +399,12 @@ impl ChartSpec {
                 draw_text_aligned(pm, &label, font, fs, x, pb_ + fs * 1.4, gray, HAlign::Center);
             }
             for (k, se) in self.series.iter().enumerate() {
-                let val = se.values.get(i).copied().unwrap_or(0.0);
+                let val = val(se, i);
                 let (f0, f1) = if self.stacked {
-                    let a = ((stack[i] - bottom_v) / span) as f32;
-                    stack[i] += val.max(0.0);
-                    (a, ((stack[i] - bottom_v) / span) as f32)
+                    let st = if val < 0.0 { &mut stack_neg[i] } else { &mut stack[i] };
+                    let a = ((*st - bottom_v) / span) as f32;
+                    *st += val;
+                    (a, ((*st - bottom_v) / span) as f32)
                 } else {
                     (zero_f, ((val - bottom_v) / span) as f32)
                 };
@@ -417,7 +433,8 @@ impl ChartSpec {
             }
         }
         for (k, pts) in line_pts.iter().enumerate() {
-            let c = self.series[k].color;
+            let Some(se) = self.series.get(k) else { continue };
+            let c = se.color;
             let mut pb = PathBuilder::new();
             for (j, (x, y)) in pts.iter().enumerate() {
                 if j == 0 {
@@ -450,6 +467,9 @@ impl ChartSpec {
         }
     }
 }
+
+/// Largest magnitude a chart value may have.
+pub const MAX_VALUE: f64 = 1e15;
 
 fn nice_scale(maxv: f64) -> (f64, f64) {
     let raw = maxv / 5.0;
@@ -484,5 +504,37 @@ pub fn fmt_value(v: f64) -> String {
         format!("{}", v as i64)
     } else {
         format!("{v:.2}").trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+#[cfg(test)]
+mod chart_tests {
+    use super::*;
+
+    fn spec(values: Vec<f64>, series: bool) -> ChartSpec {
+        let mut c = ChartSpec::sample(ChartKind::Column);
+        c.categories = (0..values.len()).map(|i| format!("c{i}")).collect();
+        if series {
+            c.series = vec![Series { name: "a".into(), values, color: PALETTE[0] }];
+        } else {
+            c.series.clear();
+        }
+        c
+    }
+
+    #[test]
+    fn extreme_and_empty_values_render() {
+        // each of these used to hang or panic
+        spec(vec![-5.0, -3.0], true).render(300, 200);
+        spec(vec![f64::MAX, 1.0], true).render(300, 200);
+        spec(vec![f64::NAN, f64::INFINITY], true).render(300, 200);
+        spec(vec![], false).render(300, 200);
+        let mut s = spec(vec![1.0, -2.0], true);
+        s.stacked = true;
+        s.border = Some(Rgb(0, 0, 0));
+        s.render(0, 0);
+        s.kind = ChartKind::Line;
+        s.series.clear();
+        s.render(100, 100);
     }
 }

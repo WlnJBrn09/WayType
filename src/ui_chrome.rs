@@ -68,6 +68,13 @@ fn shortcut_table() -> &'static Vec<(Modifiers, Key, Action)> {
             ("Ctrl+Alt+M", Action::InsertComment),
             ("Ctrl+Shift+X", Action::Shortcuts),
             ("Ctrl+Alt+H", Action::ToggleOutline),
+            ("Ctrl+Space", Action::ClearFormatting),
+            ("Ctrl+G", Action::FindNext),
+            ("Ctrl+Shift+G", Action::FindPrev),
+            ("Ctrl+Alt+C", Action::CopyFormat),
+            ("Ctrl+Alt+V", Action::PasteFormat),
+            ("Alt+Shift+Up", Action::MoveParaUp),
+            ("Alt+Shift+Down", Action::MoveParaDown),
         ];
         for (s, a) in extra {
             if let Some((m, k)) = parse_shortcut(s) {
@@ -87,7 +94,8 @@ pub fn match_shortcut(key: Key, physical_key: Option<Key>, modifiers: egui::Modi
         return None;
     }
     shortcut_table().iter().find_map(|(m, k, a)| {
-        let mods_ok = m.ctrl == modifiers.ctrl && m.alt == modifiers.alt && m.shift == modifiers.shift;
+        // "Ctrl" shortcuts are Cmd on macOS (`command` is Ctrl elsewhere)
+        let mods_ok = m.ctrl == (modifiers.ctrl || modifiers.command) && m.alt == modifiers.alt && m.shift == modifiers.shift;
         let key_ok = *k == key || Some(*k) == physical_key;
         (mods_ok && key_ok).then_some(*a)
     })
@@ -100,12 +108,18 @@ pub fn global_shortcuts(app: &mut App, ctx: &egui::Context) {
     let focused = ctx.memory(|m| m.focused());
     let canvas_handles = focused == Some(app.canvas_id) && app.ui.dialog.is_none();
     let text_field_focus = focused.is_some() && focused != Some(app.canvas_id);
+    let dialog_open = app.ui.dialog.is_some();
     let mut fired = Vec::new();
     if !canvas_handles {
         ctx.input_mut(|i| {
             i.events.retain(|e| {
                 if let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = e {
                     if let Some(a) = match_shortcut(*key, *physical_key, *modifiers) {
+                        // A modal dialog owns the keyboard (the drawing editor has its own
+                        // undo): nothing may change the document behind it.
+                        if dialog_open && !matches!(a, Action::FullScreen) {
+                            return true;
+                        }
                         // While typing in a field, only document-level commands fire.
                         if text_field_focus && !matches!(a, Action::Save | Action::SaveAs | Action::Open | Action::New | Action::Print | Action::SearchMenus | Action::Shortcuts | Action::FullScreen) {
                             return true;
@@ -955,7 +969,7 @@ fn outline(app: &mut App, ui: &mut Ui, r: Rect) {
         if resp.clicked() {
             switch_to = Some(ti);
         }
-        if resp.double_clicked() {
+        if resp.double_clicked() && !app.ed.readonly() {
             app.ui.tab_rename = Some((ti, app.ed.doc.tabs[ti].title.clone()));
         }
         y += 38.4;
@@ -1152,7 +1166,7 @@ fn ruler_bar(app: &mut App, ui: &mut Ui, r: Rect) {
             }
         }
         tooltip_gc(ui, &resp);
-        if resp.dragged() {
+        if resp.dragged() && !app.ed.readonly() {
             if let Some(pp) = resp.interact_pointer_pos() {
                 let snap = |v: f32| (v / 9.0).round() * 9.0;
                 let x_pt = snap((pp.x - base_l) / s);
@@ -1166,19 +1180,19 @@ fn ruler_bar(app: &mut App, ui: &mut Ui, r: Rect) {
                     0 => {
                         let v = clampf(x_pt, 0.0, (content.width() / s) - 36.0);
                         let first_abs = rp.indent_left + rp.indent_first;
-                        app.ed.apply_para(t, move |q| {
+                        app.ed.adjust_para(t, move |q| {
                             q.props.indent_left = Some(v);
                             q.props.indent_first = Some(first_abs - v);
                         });
                     }
                     1 => {
                         let v = x_pt - rp.indent_left;
-                        app.ed.apply_para(t, move |q| q.props.indent_first = Some(v));
+                        app.ed.adjust_para(t, move |q| q.props.indent_first = Some(v));
                     }
                     _ => {
                         let v = clampf((content.right() - pp.x) / s, 0.0, content.width() / s - 36.0);
                         let v = (v / 9.0).round() * 9.0;
-                        app.ed.apply_para(t, move |q| q.props.indent_right = Some(v));
+                        app.ed.adjust_para(t, move |q| q.props.indent_right = Some(v));
                     }
                 }
             }
@@ -1198,12 +1212,12 @@ fn ruler_bar(app: &mut App, ui: &mut Ui, r: Rect) {
             tooltip(ui, &resp, &format!("{}: {:.2} in", if lft { "Left margin" } else { "Right margin" }, mv / 72.0));
         }
         tooltip_gc(ui, &resp);
-        if resp.dragged() {
+        if resp.dragged() && !app.ed.readonly() {
             if let Some(pp) = resp.interact_pointer_pos() {
                 let si = app.ed.current_section();
                 let v = if lft { (pp.x - left) / s } else { (right - pp.x) / s };
                 let v = clampf((v / 9.0).round() * 9.0, 0.0, pg.w / 2.0 - 36.0);
-                app.ed.begin(crate::editor::EditKind::Typing, t);
+                app.ed.begin(crate::editor::EditKind::Adjust, t);
                 let sec = app.ed.tab_mut().section_mut(si);
                 if lft {
                     sec.margins.left = v;
@@ -1310,10 +1324,12 @@ fn popups(app: &mut App, ctx: &egui::Context) {
                 let mut sub_rects = Vec::new();
                 if let Some(a) = ui_popup::cascade(app, ctx, &items, pos, 1, &mut sub_rects) {
                     if a == Action::UpdateStyle && i != 99 {
-                        let st = styles[i];
-                        app.ed.set_style(st, t);
+                        // capture the paragraph's look before it takes the style
+                        app.ed.update_style_to_match_as(styles[i], t);
+                        close = true;
+                    } else {
+                        picked = Some(a);
                     }
-                    picked = Some(a);
                 }
                 rects.extend(sub_rects);
             }
@@ -1343,7 +1359,7 @@ fn popups(app: &mut App, ctx: &egui::Context) {
         Popup::TextColor | Popup::Highlight => {
             let hl = pop == Popup::Highlight;
             rects.push(surface(ctx, Id::unique("color_pop"), below, 240.0, |ui| {
-                if let Some(c) = color_palette(app, ui, hl) {
+                if let Some(c) = color_palette(app, ui, if hl { ColorTarget::Highlight } else { ColorTarget::Text }) {
                     match c {
                         None => {
                             if hl {
@@ -1580,6 +1596,25 @@ fn popups(app: &mut App, ctx: &egui::Context) {
                         let mut nt = tab;
                         nt.id = new_id();
                         nt.title = format!("Copy of {}", nt.title);
+                        // the copy gets its own paragraph ids, with its heading links
+                        // pointing at its own headings
+                        let taken = crate::model::ops::doc_para_ids(&app.ed.doc);
+                        let mut map = std::collections::HashMap::new();
+                        nt.for_each_story_mut(&mut |b| {
+                            crate::model::ops::for_each_para_mut(b, &mut |p| {
+                                if taken.contains(&p.id) {
+                                    let n = new_id();
+                                    map.insert(p.id, n);
+                                    p.id = n;
+                                }
+                            });
+                            for blk in b.iter_mut() {
+                                if let Block::Table(tb) = blk {
+                                    tb.id = new_id();
+                                }
+                            }
+                        });
+                        nt.for_each_story_mut(&mut |b| crate::model::ops::remap_heading_links(b, &map));
                         app.ed.doc.tabs.insert(ti + 1, nt);
                     }
                     app.ed.changed();
@@ -1647,7 +1682,8 @@ fn popups(app: &mut App, ctx: &egui::Context) {
 }
 
 /// Docs colour grid. Returns Some(None) for "reset", Some(Some(c)) for a colour.
-pub fn color_palette(app: &mut App, ui: &mut Ui, highlight: bool) -> Option<Option<Rgb>> {
+pub fn color_palette(app: &mut App, ui: &mut Ui, target: ColorTarget) -> Option<Option<Rgb>> {
+    let highlight = target == ColorTarget::Highlight;
     let mut out = None;
     let w = 240.0;
     ui.add_space(2.0);
@@ -1696,15 +1732,20 @@ pub fn color_palette(app: &mut App, ui: &mut Ui, highlight: bool) -> Option<Opti
     ui.add_space(4.0);
     let (r, _) = ui.allocate_exact_size(vec2(w, cell + 4.0), Sense::hover());
     let pr = Rect::from_center_size(pos2(r.left() + 12.0 + cell / 2.0, r.center().y), vec2(20.0, 20.0));
-    let presp = ui.interact(pr, Id::unique(("pal_plus", highlight)), Sense::click());
+    let presp = ui.interact(pr, Id::unique(("pal_plus", format!("{target:?}"))), Sense::click());
     ui.painter().circle_stroke(pr.center(), 10.0, Stroke::new(1.0, OUTLINE));
     paint_icon(ui, pr.center(), "add", 16.0, TEXT2);
     tooltip_gc(ui, &presp);
     tooltip(ui, &presp, "Add a custom color");
     if presp.clicked() {
-        let cur = if highlight { app.ed.caret_char().highlight.unwrap_or(Rgb(0xFF, 0xFF, 0x00)) } else { app.ed.caret_char().color };
+        let cur = match target {
+            ColorTarget::Highlight => app.ed.caret_char().highlight.unwrap_or(Rgb(0xFF, 0xFF, 0x00)),
+            ColorTarget::Text => app.ed.caret_char().color,
+            ColorTarget::CellBg | ColorTarget::PageColor => Rgb::WHITE,
+            _ => Rgb::BLACK,
+        };
         let (h, s, v) = rgb_to_hsv(cur);
-        app.ui.dialog = Some(Dialog::CustomColor { target: if highlight { ColorTarget::Highlight } else { ColorTarget::Text }, hex: format!("#{}", cur.hex()), h, s, v });
+        app.ui.dialog = Some(Dialog::CustomColor { target, hex: format!("#{}", cur.hex()), h, s, v });
         app.ui.popup = None;
     }
     let customs: Vec<Rgb> = app.settings.recent_colors.iter().map(|c| Rgb(c.0, c.1, c.2)).collect();
@@ -1771,4 +1812,24 @@ pub fn show_toast(app: &mut App, ctx: &egui::Context) {
     let r = Rect::from_min_size(pos2(screen.left() + 24.0, screen.bottom() - 24.0 - size.y), size);
     painter.rect_filled(r, 4.0, Color32::from_rgb(0x32, 0x33, 0x36));
     painter.galley(r.min + vec2(24.0, 14.0), g, Color32::WHITE);
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn listed_shortcuts_are_bound() {
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::NONE };
+        let ctrl_shift = Modifiers { ctrl: true, shift: true, ..Modifiers::NONE };
+        let ctrl_alt = Modifiers { ctrl: true, alt: true, ..Modifiers::NONE };
+        let alt_shift = Modifiers { alt: true, shift: true, ..Modifiers::NONE };
+        assert_eq!(match_shortcut(Key::G, None, ctrl), Some(Action::FindNext));
+        assert_eq!(match_shortcut(Key::G, None, ctrl_shift), Some(Action::FindPrev));
+        assert_eq!(match_shortcut(Key::C, None, ctrl_alt), Some(Action::CopyFormat));
+        assert_eq!(match_shortcut(Key::V, None, ctrl_alt), Some(Action::PasteFormat));
+        assert_eq!(match_shortcut(Key::Space, None, ctrl), Some(Action::ClearFormatting));
+        assert_eq!(match_shortcut(Key::ArrowUp, None, alt_shift), Some(Action::MoveParaUp));
+        assert_eq!(match_shortcut(Key::ArrowDown, None, alt_shift), Some(Action::MoveParaDown));
+    }
 }

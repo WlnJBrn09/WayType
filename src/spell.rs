@@ -63,12 +63,18 @@ impl Spell {
         out
     }
 
+    /// The form of a word `misspelled` looks up (surrounding apostrophes removed).
+    fn key(word: &str) -> &str {
+        word.trim_matches(|c: char| c == '\'' || c == '\u{2019}')
+    }
     pub fn add_word(&mut self, word: &str) {
-        self.personal.insert(word.to_lowercase());
-        self.cache.remove(word);
+        let w = Self::key(word);
+        self.personal.insert(w.to_lowercase());
+        self.cache.remove(w);
     }
     pub fn ignore(&mut self, word: &str) {
-        self.ignored.insert(word.to_string());
-        self.cache.remove(word);
+        let w = Self::key(word);
+        self.ignored.insert(w.to_string());
+        self.cache.remove(w);
     }
 }

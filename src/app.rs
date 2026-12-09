@@ -53,13 +53,10 @@ pub enum ColorTarget {
     Text,
     Highlight,
     PageColor,
+    /// table / paragraph background in the dialog that opened the picker
     CellBg,
+    /// border colour in the dialog that opened the picker
     Border,
-    ChartBg,
-    ChartTitle,
-    ChartSlice(usize),
-    ShapeFill,
-    ShapeStroke,
     Watermark,
 }
 
@@ -89,7 +86,7 @@ pub enum Dialog {
     Borders { top: bool, bottom: bool, left: bool, right: bool, width: String, color: Rgb, bg: Option<Rgb>, pad: String },
     Rename { text: String },
     SpellCheck { word: Option<(Pos, Pos, String)>, sugg: Vec<String> },
-    ConfirmClose { then: Option<Action> },
+    ConfirmClose { then: crate::filepick::AfterSave },
     Message { title: String, body: String },
     Columns { n: usize, gap: String },
 }
@@ -149,6 +146,8 @@ impl From<Rect> for DRect {
 
 #[derive(Default)]
 pub struct UiState {
+    /// a dialog waiting under the custom colour picker it opened (gets the colour back)
+    pub dialog_parent: Option<Dialog>,
     /// screen rects of overlays drawn inside the canvas layer (this frame / last frame):
     /// presses inside them belong to the overlay, not the document
     pub canvas_overlays: Vec<egui::Rect>,
@@ -204,7 +203,7 @@ pub struct App {
     pub view: View,
     pub spell: Spell,
     pub ui: UiState,
-    pub clip: Option<(String, Vec<Block>, std::collections::BTreeMap<String, ImageData>)>,
+    pub clip: Option<Clip>,
     pub canvas_id: Id,
     pub thumbs: HashMap<PathBuf, Option<std::sync::Arc<crate::ui_home::Thumb>>>,
     pub quit_requested: bool,
@@ -271,7 +270,7 @@ impl App {
         }
         self.ed = Editor::new(doc, None, self.settings.author.clone());
         self.ed.rev = 2;
-        self.ed.saved_rev = 1;
+        self.ed.mark_unsaved();
         self.screen = Screen::Editor;
         self.ui.side = None;
         self.ui.dialog = None;
@@ -304,7 +303,7 @@ impl App {
         let purpose = self.picker.take().unwrap().purpose;
         let Some(path) = res else { return };
         match purpose {
-            Purpose::Open => self.open_path(&path),
+            Purpose::Open => self.leave_doc(ctx, crate::filepick::AfterSave::Open(path)),
             Purpose::SaveAs(then) => {
                 if self.save_to(ctx, with_ext(path, "docx")) {
                     self.after_save(ctx, then);
@@ -350,7 +349,25 @@ impl App {
                 self.quit_requested = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            AfterSave::Open(p) => self.open_path(&p),
+            AfterSave::NewDoc(d) => self.new_doc(*d),
         }
+    }
+
+    /// Leave the open document, then do `then`: saves a document that has a file, asks
+    /// about an unsaved one with content, and stays put when saving fails.
+    pub fn leave_doc(&mut self, ctx: &egui::Context, then: crate::filepick::AfterSave) {
+        if self.screen == Screen::Editor && self.ed.dirty() {
+            if self.ed.path.is_some() {
+                if !self.save(ctx, false) {
+                    return;
+                }
+            } else if !self.ed.doc.is_blank() {
+                self.ui.dialog = Some(Dialog::ConfirmClose { then });
+                return;
+            }
+        }
+        self.after_save(ctx, then);
     }
 
     pub fn open_path(&mut self, p: &Path) {
@@ -400,7 +417,7 @@ impl App {
             Ok(()) => {
                 if fmt == Fmt::Docx {
                     self.ed.path = Some(path.clone());
-                    self.ed.saved_rev = self.ed.rev;
+                    self.ed.mark_saved();
                     self.ed.last_saved_msg = "Saved to disk".into();
                     let title = self.ed.doc.title.clone();
                     self.settings.touch_recent(&path, &title);
@@ -465,17 +482,20 @@ impl App {
         match a {
             Undo => ed.can_undo() && !ro,
             Redo => ed.can_redo() && !ro,
-            Cut | Copy | Delete => !ed.sel.is_caret() || ed.sel_image.is_some(),
+            Copy => !ed.sel.is_caret() || ed.sel_image.is_some(),
+            Cut | Delete => (!ed.sel.is_caret() || ed.sel_image.is_some()) && !ro,
             RowAbove | RowBelow | ColLeft | ColRight | DeleteRow | DeleteCol | DeleteTable | DistributeRows | DistributeCols | SortAsc | SortDesc | PinHeader | TableProperties => {
                 ed.cur_cell().is_some() && !ro
             }
-            MergeCells => ed.cur_cell().is_some() && !ed.sel.is_caret() && ed.sel.anchor.p.cell != ed.sel.head.p.cell,
-            UnmergeCells => ed.cur_cell().is_some(),
-            ImageOptions | AltText | ReplaceImage | ResetImage => ed.sel_image.is_some(),
-            AcceptAll | RejectAll => !ed.all_revisions().is_empty(),
-            RemoveLink | OpenLink => ed.caret_link().is_some(),
-            Columns(_) => true,
-            _ => !ro || matches!(a, New | NewFromTemplate | Open | MakeCopy | Download(_) | EmailAttachment | CopyFilePath | ShowInFolder | Print | Home | ModeEditing | ModeSuggesting | ModeViewing | ToggleOutline | TogglePrintLayout | ToggleRuler | ToggleNonPrinting | FullScreen | Zoom(_) | WordCount | Shortcuts | About | SearchMenus | Find | Copy | SelectAll | DocDetails | Preferences | ShowComments | ToggleEquationToolbar),
+            MergeCells => ed.cur_cell().is_some() && !ed.sel.is_caret() && ed.sel.anchor.p.cell != ed.sel.head.p.cell && !ro,
+            UnmergeCells => ed.cur_cell().is_some() && !ro,
+            ImageOptions => ed.sel_image.is_some(),
+            AltText | ReplaceImage | ResetImage => ed.sel_image.is_some() && !ro,
+            AcceptAll | RejectAll => !ed.all_revisions().is_empty() && !ro,
+            OpenLink => ed.caret_link().is_some(),
+            RemoveLink => ed.caret_link().is_some() && !ro,
+            Columns(_) => !ro,
+            _ => !ro || matches!(a, New | NewFromTemplate | Open | MakeCopy | Download(_) | EmailAttachment | CopyFilePath | ShowInFolder | Print | Home | ModeEditing | ModeSuggesting | ModeViewing | ToggleOutline | TogglePrintLayout | ToggleRuler | ToggleNonPrinting | FullScreen | Zoom(_) | WordCount | Shortcuts | About | SearchMenus | Find | Copy | SelectAll | DocDetails | Preferences | ShowComments | ToggleEquationToolbar | CopyFormat | FindNext | FindPrev),
         }
     }
 
@@ -517,7 +537,7 @@ impl App {
         }
         let ed = &mut self.ed;
         match a {
-            New => self.new_doc(Document::new()),
+            New => self.leave_doc(ctx, crate::filepick::AfterSave::NewDoc(Box::new(Document::new()))),
             NewFromTemplate => self.ui.dialog = Some(Dialog::Templates),
             Open => self.open_dialog(ctx),
             Save => {
@@ -529,8 +549,10 @@ impl App {
             MakeCopy => {
                 let mut d = self.ed.doc.clone();
                 d.title = format!("Copy of {}", d.title);
-                self.new_doc(d);
-                self.toast(ctx, "Copy created");
+                self.leave_doc(ctx, crate::filepick::AfterSave::NewDoc(Box::new(d)));
+                if self.ui.dialog.is_none() {
+                    self.toast(ctx, "Copy created");
+                }
             }
             Download(f) => self.download(ctx, f),
             EmailAttachment | CopyFilePath | ShowInFolder => {
@@ -563,15 +585,7 @@ impl App {
                 let printers = crate::io::pdf::printers();
                 self.ui.dialog = Some(Dialog::Print { range: 0, custom: String::new(), dest: 0, printers, scale: 1.0 });
             }
-            Home => {
-                if self.ed.dirty() && self.ed.path.is_some() {
-                    self.save(ctx, false);
-                } else if self.ed.dirty() && !self.ed.doc.all_text(None).trim().is_empty() {
-                    self.ui.dialog = Some(Dialog::ConfirmClose { then: Some(Home) });
-                    return;
-                }
-                self.screen = Screen::Home;
-            }
+            Home => self.leave_doc(ctx, crate::filepick::AfterSave::Home),
             DocDetails => self.ui.dialog = Some(Dialog::Details),
             Undo => ed.undo(),
             Redo => ed.redo(),
@@ -683,7 +697,7 @@ impl App {
             Watermark => self.ui.side = Some(Side::Watermark { image: false }),
             InsertHeader => self.edit_hf(true, t),
             InsertFooter => self.edit_hf(false, t),
-            PageNumbers(style) => self.insert_page_numbers(style < 2, style % 2 == 1, t),
+            PageNumbers(style) => self.insert_page_numbers(style < 2, style % 2 == 1, None, t),
             PageCount => ed.insert_run(Run::object(Inline::PageCount, CharProps::default()), t),
             PageNumberOptions => {
                 let first = !ed.tab().first_section.different_first;
@@ -855,22 +869,28 @@ impl App {
                 if ed.paint_fmt.is_some() {
                     ed.paint_fmt = None;
                 } else {
-                    let rc = ed.caret_char();
                     let p = ed.cur_para().cloned().unwrap_or_default();
-                    let cp = CharProps {
-                        font: Some(rc.font),
-                        size: Some(rc.size),
-                        bold: Some(rc.bold),
-                        italic: Some(rc.italic),
-                        underline: Some(rc.underline),
-                        strike: Some(rc.strike),
-                        color: Some(rc.color),
-                        highlight: rc.highlight,
-                        vert: Some(rc.vert),
-                    };
-                    ed.paint_fmt = Some((cp, p.props.clone(), p.style, false));
+                    ed.paint_fmt = Some((caret_format(ed), p.props.clone(), p.style, false));
                 }
             }
+            CopyFormat => {
+                ed.copied_fmt = Some(caret_format(ed));
+                self.toast(ctx, "Text formatting copied".to_string());
+            }
+            PasteFormat => {
+                if let Some(cp) = ed.copied_fmt.clone() {
+                    ed.apply_char(t, move |c| *c = cp.clone());
+                }
+            }
+            FindNext | FindPrev => {
+                if ed.find.query.is_empty() {
+                    self.run(ctx, Find);
+                } else {
+                    ed.find_step(if a == FindNext { 1 } else { -1 });
+                }
+            }
+            MoveParaUp => ed.move_paras(-1, t),
+            MoveParaDown => ed.move_paras(1, t),
             SpellCheck => self.next_spelling(),
             ToggleSpellUnderline => {
                 self.settings.spell_underline = !self.settings.spell_underline;
@@ -965,36 +985,49 @@ impl App {
             ed.sel = Selection { anchor: s, head: e };
         }
         let (s, e) = ed.sel.ordered();
+        let head_is_end = ed.sel.head == e;
         ed.begin(crate::editor::EditKind::Other, t);
         let title = a == Action::CapsTitle;
         let upper = a == Action::CapsUpper;
+        let mut new_end = e;
         if let Some(b) = ed.blocks_mut(s.story) {
-            apply_runs(b, s, e, &move |r: &mut Run| {
-                if r.inline.is_some() {
-                    return;
-                }
-                r.text = if title {
-                    let mut out = String::new();
-                    let mut start = true;
-                    for ch in r.text.chars() {
-                        if start && ch.is_alphabetic() {
-                            out.extend(ch.to_uppercase());
-                            start = false;
-                        } else {
-                            out.extend(ch.to_lowercase());
-                            if ch.is_whitespace() {
-                                start = true;
+            for pi in paras_between(b, s.p, e.p) {
+                let Some(p) = para_in_mut(b, pi) else { continue };
+                let a0 = if pi == s.p { s.off } else { 0 };
+                let b0 = if pi == e.p { e.off } else { p.len() };
+                let before = p.len();
+                // title case: a word starts after whitespace, also across run boundaries
+                let prev = if a0 == 0 { None } else { p.raw_text().chars().nth(a0 - 1) };
+                let start = std::cell::Cell::new(prev.map(|c| c.is_whitespace()).unwrap_or(true));
+                para_apply_char(p, a0, b0, &|r: &mut Run| {
+                    if r.inline.is_some() {
+                        return;
+                    }
+                    r.text = if title {
+                        let mut out = String::new();
+                        for ch in r.text.chars() {
+                            if start.get() && ch.is_alphabetic() {
+                                out.extend(ch.to_uppercase());
+                                start.set(false);
+                            } else {
+                                out.extend(ch.to_lowercase());
+                                start.set(ch.is_whitespace());
                             }
                         }
-                    }
-                    out
-                } else if upper {
-                    r.text.to_uppercase()
-                } else {
-                    r.text.to_lowercase()
-                };
-            });
+                        out
+                    } else if upper {
+                        r.text.to_uppercase()
+                    } else {
+                        r.text.to_lowercase()
+                    };
+                });
+                // case mapping can change the length ("ß" -> "SS")
+                if pi == e.p {
+                    new_end.off = (e.off + p.len()).saturating_sub(before);
+                }
+            }
         }
+        ed.sel = if head_is_end { Selection { anchor: s, head: new_end } } else { Selection { anchor: new_end, head: s } };
         ed.changed();
     }
 
@@ -1052,13 +1085,18 @@ impl App {
 
     pub fn delete_image(&mut self, t: f64) {
         let ed = &mut self.ed;
+        if ed.readonly() {
+            return;
+        }
+        // the selection must still point at an image (it may be stale after an undo)
+        if ed.selected_image_obj().is_none() {
+            ed.sel_image = None;
+            return;
+        }
         if let Some(pos) = ed.sel_image.take() {
             ed.begin(crate::editor::EditKind::Other, t);
-            if let Some(b) = ed.blocks_mut(pos.story) {
-                if let Some(p) = para_in_mut(b, pos.p) {
-                    para_delete(p, pos.off, pos.off + 1);
-                }
-            }
+            ed.sel = Selection { anchor: pos, head: Pos { off: pos.off + 1, ..pos } };
+            ed.delete_selection();
             ed.sel = Selection::caret(pos);
             ed.changed();
         }
@@ -1069,9 +1107,9 @@ impl App {
         if ed.sel.head.story != Story::Body {
             return;
         }
+        ed.begin(crate::editor::EditKind::Other, t);
         let id = ed.doc.next_footnote;
         ed.doc.next_footnote += 1;
-        ed.begin(crate::editor::EditKind::Other, t);
         let mut fp = Paragraph::new(StyleId::Normal);
         fp.mark.size = Some(10.0);
         ed.tab_mut().footnotes.insert(id, vec![Block::Para(fp)]);
@@ -1110,18 +1148,57 @@ impl App {
         ed.set_caret(Pos { story, p: PIdx::top(0), off: len });
     }
 
-    pub fn insert_page_numbers(&mut self, header: bool, skip_first: bool, t: f64) {
+    /// Add a page number to the header/footer that the current section shows (keeping
+    /// what's already there). `page_start`: `Some(v)` also sets the section's first number.
+    pub fn insert_page_numbers(&mut self, header: bool, skip_first: bool, page_start: Option<Option<u32>>, t: f64) {
         let ed = &mut self.ed;
+        if ed.readonly() {
+            return;
+        }
+        let si = ed.current_section();
+        // the section whose header/footer this one shows (link to previous)
+        let mut owner = si;
+        loop {
+            let s = &ed.tab().sections()[owner].1;
+            if s.hf(header, HfKind::Default).is_some() || owner == 0 || !(if header { s.header_linked } else { s.footer_linked }) {
+                break;
+            }
+            owner -= 1;
+        }
         ed.begin(crate::editor::EditKind::Other, t);
-        let sec = &mut ed.tab_mut().first_section;
-        sec.different_first = skip_first;
-        let mut p = Paragraph::new(StyleId::Normal);
-        p.props.align = Some(Align::Right);
-        p.runs.push(Run::object(Inline::PageNumber, CharProps::default()));
-        let hf = HeaderFooter { blocks: vec![Block::Para(p)] };
-        *sec.hf_mut(header, HfKind::Default) = Some(hf);
-        if skip_first {
-            *sec.hf_mut(header, HfKind::First) = Some(HeaderFooter::empty());
+        fn add_number(hf: &mut Option<HeaderFooter>) {
+            let hf = hf.get_or_insert_with(HeaderFooter::empty);
+            let mut has = false;
+            for_each_para(&hf.blocks, &mut |p| has |= p.runs.iter().any(|r| matches!(r.inline.as_deref(), Some(Inline::PageNumber))));
+            if has {
+                return;
+            }
+            let num = Run::object(Inline::PageNumber, CharProps::default());
+            match hf.blocks.as_mut_slice() {
+                [Block::Para(p)] if p.is_empty() => {
+                    p.props.align = Some(Align::Right);
+                    p.runs.push(num);
+                }
+                _ => {
+                    let mut p = Paragraph::new(StyleId::Normal);
+                    p.props.align = Some(Align::Right);
+                    p.runs.push(num);
+                    hf.blocks.push(Block::Para(p));
+                }
+            }
+        }
+        {
+            let sec = ed.tab_mut().section_mut(owner);
+            add_number(sec.hf_mut(header, HfKind::Default));
+            if skip_first {
+                sec.different_first = true;
+                sec.hf_mut(header, HfKind::First).get_or_insert_with(HeaderFooter::empty);
+            } else if sec.different_first {
+                add_number(sec.hf_mut(header, HfKind::First));
+            }
+        }
+        if let Some(start) = page_start {
+            ed.tab_mut().section_mut(si).page_start = start;
         }
         ed.changed();
     }
@@ -1149,17 +1226,21 @@ impl App {
             Some((s, e)) => {
                 ed.begin(crate::editor::EditKind::Other, t);
                 let cur = range_text(ed.blocks(s.story), s, e);
-                if !le.text.is_empty() && le.text != cur && s.p == e.p {
-                    let props = ed.para(&s).and_then(|p| p.run_at(s.off + 1)).map(|r| r.props.clone()).unwrap_or_default();
-                    if let Some(b) = ed.blocks_mut(s.story) {
-                        if let Some(p) = para_in_mut(b, s.p) {
-                            para_delete(p, s.off, e.off);
-                            let mut r = Run::text(le.text.clone(), props);
-                            r.link = if url.is_empty() { None } else { Some(url.clone()) };
-                            para_insert_runs(p, s.off, vec![r]);
-                        }
+                if !le.text.is_empty() && le.text != cur {
+                    let tmpl = ed.para(&s).and_then(|p| p.run_at(s.off + 1)).filter(|r| r.inline.is_none()).cloned().unwrap_or_default();
+                    ed.sel = Selection { anchor: s, head: e };
+                    let at = ed.delete_selection();
+                    let mut r = Run { text: le.text.clone(), inline: None, rev: None, ..tmpl };
+                    r.link = if url.is_empty() { None } else { Some(url.clone()) };
+                    if ed.mode == Mode::Suggesting {
+                        let id = ed.doc.next_rev;
+                        ed.doc.next_rev += 1;
+                        r.rev = Some(Revision { id, kind: RevKind::Insert, author: ed.author.clone(), date: crate::editor::iso_now() });
                     }
-                    ed.sel = Selection::caret(Pos { off: s.off + le.text.chars().count(), ..s });
+                    if let Some(p) = ed.tab_mut().para_mut(at.story, at.p) {
+                        para_insert_runs(p, at.off, vec![r]);
+                    }
+                    ed.sel = Selection::caret(Pos { off: at.off + le.text.chars().count(), ..at });
                 } else if let Some(b) = ed.blocks_mut(s.story) {
                     let u = url.clone();
                     apply_runs(b, s, e, &move |r: &mut Run| r.link = if u.is_empty() { None } else { Some(u.clone()) });
@@ -1225,21 +1306,30 @@ impl App {
                 }
             });
         }
+        let footnotes = footnote_refs(&frag).into_iter().filter_map(|id| ed.tab().footnotes.get(&id).map(|b| (id, b.clone()))).collect();
         let html = crate::io::html::fragment_html(&self.ed.doc, &frag);
-        self.clip = Some((text.clone(), frag, images));
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            let _ = cb.set_html(html, Some(text.clone()));
-        } else {
+        self.clip = Some(Clip { text: text.clone(), frag, images, footnotes });
+        let ok = arboard::Clipboard::new().map(|mut cb| cb.set_html(html, Some(text.clone())).is_ok() || cb.set_text(text.clone()).is_ok()).unwrap_or(false);
+        if !ok {
             ctx.copy_text(text);
         }
     }
 
     /// Paste: internal rich content when it matches the system clipboard, else text/image.
     pub fn paste(&mut self, ctx: &egui::Context, plain: bool, event_text: Option<String>) {
+        if self.ed.readonly() {
+            return;
+        }
         let t = now(ctx);
         let sys_text = event_text.or_else(|| arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok()));
-        if let Some((txt, frag, images)) = self.clip.clone() {
-            let same = sys_text.as_deref().map(|s| s.replace("\r\n", "\n") == txt.replace("\r\n", "\n")).unwrap_or(true);
+        if let Some(Clip { text: txt, frag, images, footnotes }) = self.clip.clone() {
+            // Our copy is still current when the system clipboard holds its text. With no
+            // text there (an image copied elsewhere, or no clipboard access) only an
+            // object-only copy of ours, whose text is empty, still counts.
+            let same = match sys_text.as_deref() {
+                Some(s) => s.replace("\r\n", "\n") == txt.replace("\r\n", "\n"),
+                None => txt.is_empty() && !Self::clipboard_has_image(),
+            };
             if same && !frag.is_empty() {
                 if plain {
                     self.ed.paste_plain(&txt, t);
@@ -1247,7 +1337,44 @@ impl App {
                     for (k, d) in images {
                         self.ed.doc.images.entry(k).or_insert(d);
                     }
-                    self.ed.paste_fragment(fresh_ids(frag), t);
+                    let mut frag = frag;
+                    let taken = doc_para_ids(&self.ed.doc);
+                    renumber_ids(&mut frag, &taken);
+                    // pasted footnote references get their own copy of the footnote body
+                    let refs = footnote_refs(&frag);
+                    let mut map = std::collections::HashMap::new();
+                    let mut bodies = Vec::new();
+                    if self.ed.sel.head.story == Story::Body {
+                        for id in refs {
+                            if map.contains_key(&id) {
+                                continue;
+                            }
+                            let nid = self.ed.doc.next_footnote + map.len() as u32;
+                            let mut body = footnotes.get(&id).cloned().unwrap_or_else(|| {
+                                let mut p = Paragraph::new(StyleId::Normal);
+                                p.mark.size = Some(10.0);
+                                vec![Block::Para(p)]
+                            });
+                            renumber_ids(&mut body, &taken);
+                            map.insert(id, nid);
+                            bodies.push((nid, body));
+                        }
+                        remap_footnotes(&mut frag, &map);
+                    } else {
+                        // footnotes only live in the body: drop the references
+                        for_each_para_mut(&mut frag, &mut |p| {
+                            p.runs.retain(|r| !matches!(r.inline.as_deref(), Some(Inline::FootnoteRef(_))));
+                        });
+                    }
+                    self.ed.paste_fragment(frag, t);
+                    if !bodies.is_empty() {
+                        // part of the paste's undo step (paste_fragment just recorded it)
+                        self.ed.doc.next_footnote += bodies.len() as u32;
+                        for (id, b) in bodies {
+                            self.ed.tab_mut().footnotes.insert(id, b);
+                        }
+                        self.ed.changed();
+                    }
                 }
                 return;
             }
@@ -1271,18 +1398,23 @@ impl App {
         }
     }
 
+    fn clipboard_has_image() -> bool {
+        arboard::Clipboard::new().ok().map(|mut c| c.get_image().is_ok()).unwrap_or(false)
+    }
+
     pub fn next_spelling(&mut self) {
         // find the next misspelled word after the caret
         let ed = &self.ed;
         let start = ed.sel.end();
-        let all = all_paras(ed.blocks(Story::Body));
+        // every paragraph of every story (body, headers/footers, footnotes), in order
+        let all: Vec<(Story, PIdx)> = ed.tab().stories().into_iter().flat_map(|s| all_paras(ed.blocks(s)).into_iter().map(move |p| (s, p))).collect();
+        let first = all.iter().position(|(s, p)| *s == start.story && *p >= start.p).unwrap_or(0);
         let mut found = None;
         'outer: for pass in 0..2 {
-            for pi in &all {
-                if pass == 0 && *pi < start.p {
-                    continue;
-                }
-                let Some(p) = para_in(ed.blocks(Story::Body), *pi) else { continue };
+            let range = if pass == 0 { first..all.len() } else { 0..first.min(all.len()) };
+            for (story, pi) in &all[range] {
+                let (story, pi) = (*story, pi);
+                let Some(p) = para_in(ed.blocks(story), *pi) else { continue };
                 let chars: Vec<char> = p.raw_text().chars().collect();
                 let mut i = 0;
                 while i < chars.len() {
@@ -1291,12 +1423,12 @@ impl App {
                         while i < chars.len() && (chars[i].is_alphabetic() || chars[i] == '\'' || chars[i] == '\u{2019}') {
                             i += 1;
                         }
-                        if pass == 0 && *pi == start.p && a < start.off {
+                        if pass == 0 && story == start.story && *pi == start.p && a < start.off {
                             continue;
                         }
                         let w: String = chars[a..i].iter().collect();
                         if self.spell.misspelled(&w) {
-                            found = Some((Pos { story: Story::Body, p: *pi, off: a }, Pos { story: Story::Body, p: *pi, off: i }, w));
+                            found = Some((Pos { story, p: *pi, off: a }, Pos { story, p: *pi, off: i }, w));
                             break 'outer;
                         }
                     } else {
@@ -1326,24 +1458,15 @@ impl App {
     }
 }
 
-pub fn fresh_ids(frag: Vec<Block>) -> Vec<Block> {
-    frag.into_iter()
-        .map(|mut b| {
-            match &mut b {
-                Block::Para(p) => p.id = new_id(),
-                Block::Table(t) => {
-                    t.id = new_id();
-                    for r in &mut t.rows {
-                        for c in &mut r.cells {
-                            for_each_para_mut(&mut c.blocks, &mut |p| p.id = new_id());
-                        }
-                    }
-                }
-                _ => {}
-            }
-            b
-        })
-        .collect()
+/// Rich content copied inside WayType.
+#[derive(Clone)]
+pub struct Clip {
+    /// Plain text put on the system clipboard (to tell whether it still holds our copy).
+    pub text: String,
+    pub frag: Vec<Block>,
+    pub images: std::collections::BTreeMap<String, ImageData>,
+    /// Bodies of the footnotes referenced in `frag`.
+    pub footnotes: std::collections::BTreeMap<u32, Vec<Block>>,
 }
 
 pub fn collect_image_keys(b: &Block, f: &mut dyn FnMut(&str)) {
@@ -1424,10 +1547,13 @@ impl eframe::App for App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         if ctx.input(|i| i.viewport().close_requested()) && self.screen == Screen::Editor && self.ed.dirty() && !self.quit_requested {
             if self.ed.path.is_some() {
-                self.save(&ctx, false);
-            } else if !self.ed.doc.all_text(None).trim().is_empty() {
+                if !self.save(&ctx, false) {
+                    // keep the window: the failure is reported in a dialog
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+            } else if !self.ed.doc.is_blank() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.ui.dialog = Some(Dialog::ConfirmClose { then: None });
+                self.ui.dialog = Some(Dialog::ConfirmClose { then: crate::filepick::AfterSave::Quit });
             }
         }
         // dropped files
@@ -1441,7 +1567,8 @@ impl eframe::App for App {
                         self.insert_image_bytes(b, now(&ctx), false);
                     }
                 } else {
-                    self.open_path(&p);
+                    self.leave_doc(&ctx, crate::filepick::AfterSave::Open(p));
+                    break;
                 }
             }
         }
@@ -1458,5 +1585,21 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         self.settings.save();
+    }
+}
+
+/// The caret's complete text formatting, as explicit properties.
+fn caret_format(ed: &crate::editor::Editor) -> CharProps {
+    let rc = ed.caret_char();
+    CharProps {
+        font: Some(rc.font),
+        size: Some(rc.size),
+        bold: Some(rc.bold),
+        italic: Some(rc.italic),
+        underline: Some(rc.underline),
+        strike: Some(rc.strike),
+        color: Some(rc.color),
+        highlight: rc.highlight,
+        vert: Some(rc.vert),
     }
 }

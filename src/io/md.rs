@@ -27,6 +27,16 @@ pub fn read(src: &str, base: Option<&Path>) -> Res<Document> {
     let mut cell_blocks: Option<Vec<Block>> = None;
     let mut image: Option<(String, String)> = None;
     let mut title_taken = false;
+    // footnotes: label -> id, and the body blocks saved while a definition is open
+    let mut fn_ids: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut fn_def: Option<(u32, Vec<Block>)> = None;
+    let mut fn_id = |doc: &mut Document, label: &str| -> u32 {
+        *fn_ids.entry(label.to_string()).or_insert_with(|| {
+            let id = doc.next_footnote;
+            doc.next_footnote += 1;
+            id
+        })
+    };
 
     let flush = |cur: &mut Option<Paragraph>, blocks: &mut Vec<Block>, cell: &mut Option<Vec<Block>>| {
         if let Some(mut p) = cur.take() {
@@ -55,7 +65,41 @@ pub fn read(src: &str, base: Option<&Path>) -> Res<Document> {
                 }
                 pending_item = false;
             }
-            Event::End(TagEnd::Paragraph) => flush(&mut cur, &mut blocks, &mut cell_blocks),
+            Event::End(TagEnd::Paragraph) => {
+                // a lone non-breaking space is how empty paragraphs are exported
+                if let Some(p) = &mut cur {
+                    if p.runs.len() == 1 && p.runs[0].inline.is_none() && p.runs[0].text == "\u{a0}" {
+                        p.runs.clear();
+                    }
+                }
+                flush(&mut cur, &mut blocks, &mut cell_blocks)
+            }
+            Event::FootnoteReference(label) => {
+                let id = fn_id(&mut doc, &label);
+                cur.get_or_insert_with(|| Paragraph::new(StyleId::Normal)).runs.push(Run::object(Inline::FootnoteRef(id), CharProps::default()));
+            }
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                flush(&mut cur, &mut blocks, &mut cell_blocks);
+                let id = fn_id(&mut doc, &label);
+                fn_def = Some((id, std::mem::take(&mut blocks)));
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                flush(&mut cur, &mut blocks, &mut cell_blocks);
+                if let Some((id, saved)) = fn_def.take() {
+                    let mut body = std::mem::replace(&mut blocks, saved);
+                    for b in &mut body {
+                        if let Block::Para(p) = b {
+                            p.mark.size = Some(10.0);
+                        }
+                    }
+                    if body.is_empty() {
+                        let mut p = Paragraph::new(StyleId::Normal);
+                        p.mark.size = Some(10.0);
+                        body.push(Block::Para(p));
+                    }
+                    doc.tabs[0].footnotes.insert(id, body);
+                }
+            }
             Event::Start(Tag::Heading { level, .. }) => {
                 flush(&mut cur, &mut blocks, &mut cell_blocks);
                 let st = match level {
@@ -102,20 +146,30 @@ pub fn read(src: &str, base: Option<&Path>) -> Res<Document> {
                             q.runs.push(Run::text(l, cp.clone()));
                         }
                         q.mark = cp;
-                        blocks.push(Block::Para(q));
+                        match &mut cell_blocks {
+                            Some(c) => c.push(Block::Para(q)),
+                            None => blocks.push(Block::Para(q)),
+                        }
                     }
                 }
             }
             Event::Start(Tag::List(start)) => {
                 flush(&mut cur, &mut blocks, &mut cell_blocks);
                 let ordered = start.is_some();
-                let id = doc.new_list(if ordered { ListKind::Numbered } else { ListKind::Bullet }, 0);
-                if let Some((outer, _)) = lists.first() {
-                    // nested lists share the outer list id so numbering is per level
-                    lists.push((*outer, ordered));
-                    doc.lists.remove(&id);
-                } else {
-                    lists.push((id, ordered));
+                let kind = if ordered { ListKind::Numbered } else { ListKind::Bullet };
+                // nested lists of the same kind share the outer list id so numbering is per
+                // level; a different kind (ordered inside bullets, ...) gets its own list.
+                match lists.last() {
+                    Some((outer, _)) if doc.lists.get(outer).map(|d| d.kind) == Some(kind) => lists.push((*outer, ordered)),
+                    _ => {
+                        let id = doc.new_list(kind, 0);
+                        if lists.is_empty() {
+                            if let Some(d) = doc.lists.get_mut(&id) {
+                                d.start = start.map(|s| s.min(u32::MAX as u64) as u32).filter(|s| *s != 1);
+                            }
+                        }
+                        lists.push((id, ordered));
+                    }
                 }
             }
             Event::End(TagEnd::List(_)) => {
@@ -289,6 +343,9 @@ pub fn read(src: &str, base: Option<&Path>) -> Res<Document> {
         let _ = checked;
     }
     flush(&mut cur, &mut blocks, &mut cell_blocks);
+    if let Some((_, saved)) = fn_def.take() {
+        blocks = saved;
+    }
     if blocks.is_empty() {
         blocks.push(Block::Para(Paragraph::new(StyleId::Normal)));
     }
@@ -307,7 +364,60 @@ fn esc(s: &str) -> String {
     o
 }
 
-fn runs_md(doc: &Document, p: &Paragraph, img_dir: &mut Option<(std::path::PathBuf, String, usize)>) -> String {
+/// Inline code span with a backtick fence longer than any backtick run inside.
+fn code_span(s: &str) -> String {
+    let mut longest = 0;
+    let mut cur = 0;
+    for c in s.chars() {
+        if c == '`' {
+            cur += 1;
+            longest = longest.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    let fence = "`".repeat(longest + 1);
+    let pad = if s.starts_with('`') || s.ends_with('`') { " " } else { "" };
+    format!("{fence}{pad}{s}{pad}{fence}")
+}
+
+/// Link destination, wrapped in <...> when it contains characters that would end it.
+fn link_dest(url: &str) -> String {
+    if url.chars().any(|c| c.is_whitespace() || c == '(' || c == ')' || c == '<' || c == '>') {
+        format!("<{}>", url.replace('<', "%3C").replace('>', "%3E"))
+    } else {
+        url.to_string()
+    }
+}
+
+/// Escape text at the start of a paragraph that Markdown would read as block syntax
+/// (list markers, thematic breaks, setext underlines, block quotes).
+fn esc_block_start(text: &str) -> String {
+    let digits = text.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 && digits <= 9 {
+        let rest = &text[digits..];
+        if (rest.starts_with(". ") || rest.starts_with(") ")) || rest == "." || rest == ")" {
+            return format!("{}\\{}", &text[..digits], rest);
+        }
+    }
+    match text.chars().next() {
+        Some('-' | '+' | '=') => format!("\\{text}"),
+        _ => text.to_string(),
+    }
+}
+
+fn image_ext(mime: &str) -> &'static str {
+    match mime {
+        m if m.contains("jpeg") || m.contains("jpg") => "jpg",
+        m if m.contains("gif") => "gif",
+        m if m.contains("webp") => "webp",
+        m if m.contains("bmp") => "bmp",
+        m if m.contains("svg") => "svg",
+        _ => "png",
+    }
+}
+
+fn runs_md(doc: &Document, p: &Paragraph, img_dir: &mut Option<(std::path::PathBuf, String, usize)>, fn_nums: &std::collections::HashMap<u32, u32>) -> String {
     let mut out = String::new();
     let base = doc.resolve_char(p, None);
     for r in &p.runs {
@@ -319,7 +429,7 @@ fn runs_md(doc: &Document, p: &Paragraph, img_dir: &mut Option<(std::path::PathB
                 Inline::Image(img) => {
                     if let (Some((dir, rel, n)), Some(data)) = (img_dir.as_mut(), doc.images.get(&img.key)) {
                         *n += 1;
-                        let ext = if data.mime.contains("jpeg") { "jpg" } else { "png" };
+                        let ext = image_ext(&data.mime);
                         let name = format!("image{n}.{ext}");
                         let _ = std::fs::create_dir_all(&*dir);
                         if std::fs::write(dir.join(&name), &*data.bytes).is_ok() {
@@ -328,13 +438,17 @@ fn runs_md(doc: &Document, p: &Paragraph, img_dir: &mut Option<(std::path::PathB
                     }
                 }
                 Inline::Equation(s) => out.push_str(&format!("${}$", s)),
-                Inline::FootnoteRef(n) => out.push_str(&format!("[^{n}]")),
+                Inline::FootnoteRef(n) => out.push_str(&format!("[^{}]", fn_nums.get(n).copied().unwrap_or(*n))),
                 _ => {}
             }
             continue;
         }
         let rc = doc.resolve_char(p, Some(&r.props));
         let mut t = esc(&r.text).replace('\u{000B}', "  \n");
+        if t.trim().is_empty() {
+            out.push_str(&t);
+            continue;
+        }
         let lead = t.len() - t.trim_start().len();
         let trail = t.len() - t.trim_end().len();
         let (pre, body, post) = (t[..lead].to_string(), t[lead..t.len() - trail].to_string(), t[t.len() - trail..].to_string());
@@ -345,7 +459,7 @@ fn runs_md(doc: &Document, p: &Paragraph, img_dir: &mut Option<(std::path::PathB
         t = body;
         let mono = rc.font == "OpenMono Kinky";
         if mono {
-            t = format!("`{}`", r.text.trim());
+            t = code_span(r.text.trim());
         }
         if rc.strike {
             t = format!("~~{t}~~");
@@ -357,7 +471,7 @@ fn runs_md(doc: &Document, p: &Paragraph, img_dir: &mut Option<(std::path::PathB
             t = format!("**{t}**");
         }
         if let Some(l) = &r.link {
-            t = format!("[{t}]({l})");
+            t = format!("[{t}]({})", link_dest(l));
         }
         out.push_str(&pre);
         out.push_str(&t);
@@ -373,28 +487,36 @@ pub fn write(doc: &Document, path: &Path) -> Res<String> {
     let mut img_dir = path.parent().map(|d| (d.join(&rel), rel.clone(), 0usize));
     let mut out = String::new();
     for (ti, tab) in doc.tabs.iter().enumerate() {
-        if doc.tabs.len() > 1 {
-            if ti > 0 {
-                out.push_str("\n---\n\n");
-            }
+        if doc.tabs.len() > 1 && ti > 0 {
+            out.push_str("\n---\n\n");
         }
-        let mut labels = std::collections::HashMap::new();
-        crate::layout::compute_labels(doc, &tab.blocks, &mut labels);
+        let fn_nums = crate::layout::footnote_numbers(&tab.blocks);
+        // ordinal of each numbered item (Markdown only knows arabic numbers)
+        let mut counters: std::collections::HashMap<u32, [u32; 9]> = std::collections::HashMap::new();
         let mut prev_list = false;
-        for b in &tab.blocks {
+        // trailing empty paragraphs are not worth exporting
+        let last_content = tab.blocks.iter().rposition(|b| !matches!(b, Block::Para(p) if p.list.is_none() && p.style == StyleId::Normal && p.runs.is_empty())).map(|i| i + 1).unwrap_or(0);
+        for b in &tab.blocks[..last_content] {
             match b {
                 Block::Para(p) => {
-                    let text = runs_md(doc, p, &mut img_dir);
+                    let text = esc_block_start(&runs_md(doc, p, &mut img_dir, &fn_nums));
                     if let Some(li) = &p.list {
                         let indent = "    ".repeat(li.level as usize);
-                        let kind = doc.lists.get(&li.list).map(|d| d.kind).unwrap_or(ListKind::Bullet);
+                        let def = doc.lists.get(&li.list);
+                        let kind = def.map(|d| d.kind).unwrap_or(ListKind::Bullet);
+                        let lvl = (li.level as usize).min(8);
+                        let c = counters.entry(li.list).or_insert_with(|| {
+                            let mut c = [0; 9];
+                            c[0] = def.and_then(|d| d.start).unwrap_or(1).saturating_sub(1);
+                            c
+                        });
+                        c[lvl] += 1;
+                        for d in c.iter_mut().skip(lvl + 1) {
+                            *d = 0;
+                        }
                         let marker = match kind {
                             ListKind::Bullet => "-".to_string(),
-                            ListKind::Numbered => {
-                                let l = labels.get(&p.id).cloned().unwrap_or_else(|| "1.".into());
-                                let digits: String = l.chars().take_while(|c| c.is_ascii_digit()).collect();
-                                if digits.is_empty() { "1.".into() } else { format!("{}.", digits.trim_start_matches('0').max("1")) }
-                            }
+                            ListKind::Numbered => format!("{}.", c[lvl]),
                             ListKind::Check => if li.checked { "- [x]".into() } else { "- [ ]".into() },
                         };
                         out.push_str(&format!("{indent}{marker} {text}\n"));
@@ -419,6 +541,8 @@ pub fn write(doc: &Document, path: &Path) -> Res<String> {
                         _ => "",
                     };
                     if text.trim().is_empty() && prefix.is_empty() {
+                        // keep blank lines the author put in (read back as empty paragraphs)
+                        out.push_str("&nbsp;\n\n");
                         continue;
                     }
                     if p.style == StyleId::Subtitle {
@@ -440,7 +564,7 @@ pub fn write(doc: &Document, path: &Path) -> Res<String> {
                                 if c.covered {
                                     return String::new();
                                 }
-                                c.blocks.iter().filter_map(|b| b.as_para()).map(|p| runs_md(doc, p, &mut img_dir)).collect::<Vec<_>>().join("<br>")
+                                c.blocks.iter().filter_map(|b| b.as_para()).map(|p| runs_md(doc, p, &mut img_dir, &fn_nums)).collect::<Vec<_>>().join("<br>")
                             })
                             .collect();
                         out.push_str(&format!("| {} |\n", cells.join(" | ")));
@@ -450,33 +574,44 @@ pub fn write(doc: &Document, path: &Path) -> Res<String> {
                     }
                     out.push('\n');
                 }
-                Block::Toc(_) => {
-                    for (_, lvl, text, _) in outline(&tab.blocks) {
+                Block::Toc(toc) => {
+                    if prev_list {
+                        out.push('\n');
+                        prev_list = false;
+                    }
+                    for (_, lvl, text, _) in outline(&tab.blocks).into_iter().filter(|h| h.1 <= toc.levels.max(1)) {
                         let anchor: String = text.to_lowercase().chars().filter_map(|c| if c.is_alphanumeric() { Some(c) } else if c == ' ' || c == '-' { Some('-') } else { None }).collect();
-                        out.push_str(&format!("{}- [{}](#{})\n", "  ".repeat(lvl as usize - 1), esc(&text), anchor));
+                        out.push_str(&format!("{}- [{}](#{})\n", "  ".repeat((lvl as usize).saturating_sub(1)), esc(&text), anchor));
                     }
                     out.push('\n');
                 }
                 Block::SectionBreak(_) => {}
             }
         }
-        if !tab.footnotes.is_empty() {
-            for (n, bl) in &tab.footnotes {
-                let t: Vec<String> = bl.iter().filter_map(|b| b.as_para()).map(|p| runs_md(doc, p, &mut img_dir)).collect();
-                out.push_str(&format!("[^{n}]: {}\n", t.join(" ")));
-            }
+        if prev_list {
+            out.push('\n');
+        }
+        let mut fns: Vec<(u32, &Vec<Block>)> = tab.footnotes.iter().filter_map(|(id, b)| fn_nums.get(id).map(|n| (*n, b))).collect();
+        fns.sort_by_key(|(n, _)| *n);
+        for (n, bl) in fns {
+            let t: Vec<String> = bl.iter().filter_map(|b| b.as_para()).map(|p| runs_md(doc, p, &mut img_dir, &fn_nums)).filter(|t| !t.trim().is_empty()).collect();
+            out.push_str(&format!("[^{n}]: {}\n", t.join(" ")));
         }
     }
     Ok(out.trim_end().to_string() + "\n")
 }
 
+/// Headings shown in a table of contents: same entries as the on-page TOC (no Title).
 pub fn outline(blocks: &[Block]) -> Vec<(u64, u8, String, PIdx)> {
     blocks
         .iter()
         .enumerate()
         .filter_map(|(i, b)| {
             let p = b.as_para()?;
-            let l = p.style.heading_level()?;
+            if p.style == StyleId::Title {
+                return None;
+            }
+            let l = p.style.outline_level()?;
             let t = p.plain_text();
             if t.trim().is_empty() {
                 return None;
@@ -484,4 +619,63 @@ pub fn outline(blocks: &[Block]) -> Vec<(u64, u8, String, PIdx)> {
             Some((p.id, l, t, PIdx::top(i)))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc_with(blocks: Vec<Block>) -> Document {
+        let mut d = Document::new();
+        d.tabs[0].blocks = blocks;
+        d
+    }
+
+    #[test]
+    fn title_and_toc_export() {
+        let d = doc_with(vec![
+            Block::Para(Paragraph::with_text(StyleId::Title, "Report")),
+            Block::Toc(Toc { id: 1, style: TocStyle::Dotted, show_numbers: true, show_links: true, levels: 3 }),
+            Block::Para(Paragraph::with_text(StyleId::H1, "Intro")),
+        ]);
+        let md = write(&d, Path::new("/nonexistent/x.md")).unwrap();
+        assert!(md.contains("- [Intro](#intro)"));
+        assert!(!md.contains("[Report]"));
+        let txt = crate::io::txt_write(&d);
+        assert!(txt.contains("Intro"));
+    }
+
+    #[test]
+    fn whitespace_run() {
+        let mut p = Paragraph::new(StyleId::Normal);
+        p.runs.push(Run::text("a", CharProps { bold: Some(true), ..Default::default() }));
+        p.runs.push(Run::text(" ", CharProps::default()));
+        p.runs.push(Run::text("b", CharProps { italic: Some(true), ..Default::default() }));
+        let md = write(&doc_with(vec![Block::Para(p)]), Path::new("/nonexistent/x.md")).unwrap();
+        assert_eq!(md, "**a** *b*\n");
+    }
+
+    #[test]
+    fn footnotes_round_trip() {
+        let d = read("Hello[^a] world.\n\n[^a]: The note.\n", None).unwrap();
+        assert_eq!(d.tabs[0].blocks.len(), 1);
+        assert_eq!(d.tabs[0].footnotes.len(), 1);
+        let body = d.tabs[0].footnotes.values().next().unwrap();
+        assert_eq!(body[0].as_para().unwrap().plain_text(), "The note.");
+        let md = write(&d, Path::new("/nonexistent/x.md")).unwrap();
+        assert!(md.contains("Hello[^1] world."), "{md}");
+        assert!(md.contains("[^1]: The note."), "{md}");
+    }
+
+    #[test]
+    fn lists_and_escapes() {
+        let d = read("3. a\n4. b\n    - x\n\n1\\. not a list\n\n&nbsp;\n\nend\n", None).unwrap();
+        let md = write(&d, Path::new("/nonexistent/x.md")).unwrap();
+        assert!(md.starts_with("3. a\n4. b\n    - x\n"), "{md}");
+        assert!(md.contains("1\\. not a list"), "{md}");
+        assert!(md.contains("&nbsp;"), "{md}");
+        let p = |i: usize| d.tabs[0].blocks[i].as_para().unwrap().clone();
+        assert_ne!(p(0).list.as_ref().unwrap().list, p(2).list.as_ref().unwrap().list);
+        assert!(p(4).runs.is_empty());
+    }
 }

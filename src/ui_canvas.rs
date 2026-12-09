@@ -93,7 +93,8 @@ pub fn show(app: &mut App, ui: &mut Ui, rect: Rect, left_reserved: f32) {
     // ---------------------------------------------------------------- input
     let rev_before = app.ed.rev;
     let sel_before = app.ed.sel;
-    if focused && app.ui.dialog.is_none() {
+    // open dialogs, menus and popups take the keyboard
+    if focused && app.ui.dialog.is_none() && app.ui.popup.is_none() && app.ui.ctx_menu.is_none() {
         keyboard(app, &ctx, rect);
     }
     app.ui.canvas_overlays_prev = std::mem::take(&mut app.ui.canvas_overlays);
@@ -213,6 +214,9 @@ fn next_cell(app: &mut App, back: bool, t: f64) {
         }
         cells[i - 1]
     } else if i + 1 >= cells.len() {
+        if ed.readonly() {
+            return;
+        }
         // add a row at the end
         let tmpl = tb.rows[rows - 1].clone();
         ed.begin(EditKind::Other, t);
@@ -594,7 +598,7 @@ fn mouse(app: &mut App, ui: &mut Ui, resp: &egui::Response, rect: Rect) {
                         deg = (deg / 15.0).round() * 15.0;
                     }
                     let deg = (deg + 360.0) % 360.0;
-                    app.ed.update_image(t, move |img| img.rotation = deg);
+                    app.ed.adjust_image(t, move |img| img.rotation = deg);
                 }
                 _ => {}
             }
@@ -620,7 +624,9 @@ fn mouse(app: &mut App, ui: &mut Ui, resp: &egui::Response, rect: Rect) {
                 if moved.0.abs() > 3.0 || moved.1.abs() > 3.0 {
                     let wrap = app.ed.selected_image_obj().map(|i| i.wrap).unwrap_or(Wrap::Inline);
                     let s = app.view.scale;
-                    if wrap == Wrap::Inline {
+                    if app.ed.readonly() {
+                        // Viewing mode: images stay put
+                    } else if wrap == Wrap::Inline {
                         // move inline image to the drop position
                         if let (Some(ip), Some(drop)) = (app.ed.sel_image, pos.and_then(|p| hit_test(&app.ed, &app.view, p, hf)).and_then(|h| h.pos)) {
                             let frag = slice(app.ed.blocks(ip.story), ip, Pos { off: ip.off + 1, ..ip });
@@ -757,9 +763,13 @@ fn hf_bar(app: &mut App, ui: &mut Ui, rect: Rect) {
     let (lr, _) = ui.allocate_exact_size(g.size() + vec2(12.0, 6.0), Sense::hover());
     ui.painter().rect_filled(lr, 3.0, Color32::from_gray(240));
     ui.painter().galley(lr.min + vec2(6.0, 3.0), g, TEXT2);
-    let si = section as usize;
+    // `section` owns the header/footer being edited (it may be inherited through "Link to
+    // previous"); the page's own section is the one these options belong to.
+    let owner = section as usize;
+    let si = pg.section.min(app.ed.tab().sections().len().saturating_sub(1));
+    let ro = app.ed.readonly();
     let mut diff = app.ed.tab().sections().get(si).map(|s| s.1.different_first).unwrap_or(false);
-    if checkbox(ui, &mut diff, "Different first page").changed() {
+    if checkbox(ui, &mut diff, "Different first page").changed() && !ro {
         app.ed.begin(EditKind::Other, t);
         app.ed.tab_mut().section_mut(si).different_first = diff;
         app.ed.changed();
@@ -767,7 +777,7 @@ fn hf_bar(app: &mut App, ui: &mut Ui, rect: Rect) {
     if si > 0 {
         let s = app.ed.tab().sections()[si].1.clone();
         let mut linked = if header { s.header_linked } else { s.footer_linked };
-        if checkbox(ui, &mut linked, "Link to previous").changed() {
+        if checkbox(ui, &mut linked, "Link to previous").changed() && !ro {
             app.ed.begin(EditKind::Other, t);
             let sec = app.ed.tab_mut().section_mut(si);
             if header {
@@ -781,9 +791,9 @@ fn hf_bar(app: &mut App, ui: &mut Ui, rect: Rect) {
     if ui.add(egui::Label::new(egui::RichText::new("Options").font(ui_font_medium(13.0)).color(ACCENT_DARK)).sense(Sense::click())).clicked() {
         app.run(&ctx, Action::HeaderFooterOptions);
     }
-    if ui.add(egui::Label::new(egui::RichText::new(if header { "Remove header" } else { "Remove footer" }).font(ui_font_medium(13.0)).color(ACCENT_DARK)).sense(Sense::click())).clicked() {
+    if ui.add(egui::Label::new(egui::RichText::new(if header { "Remove header" } else { "Remove footer" }).font(ui_font_medium(13.0)).color(ACCENT_DARK)).sense(Sense::click())).clicked() && !ro {
         app.ed.begin(EditKind::Other, t);
-        *app.ed.tab_mut().section_mut(si).hf_mut(header, kind) = None;
+        *app.ed.tab_mut().section_mut(owner).hf_mut(header, kind) = None;
         let first = first_para(&app.ed.tab().blocks).unwrap_or(PIdx::top(0));
         app.ed.sel = Selection::caret(Pos { story: Story::Body, p: first, off: 0 });
         app.ed.changed();
@@ -827,7 +837,9 @@ fn margin(app: &mut App, ui: &mut Ui, rect: Rect) {
         }
     }
     let mut seen = std::collections::HashSet::new();
-    for (rv, _, p) in app.ed.all_revisions() {
+    // collected once per frame: each card looks up its own revision in it
+    let all_revs = app.ed.all_revisions();
+    for (rv, _, p) in all_revs.iter().cloned() {
         if seen.insert(rv.id) {
             if let Some(r) = render::pos_rect(&app.ed, &app.view, &p) {
                 cards.push(Card { y: r.top(), kind: CardKind::Revision(rv.id) });
@@ -874,7 +886,7 @@ fn margin(app: &mut App, ui: &mut Ui, rect: Rect) {
         match c.kind {
             CardKind::New => new_comment_card(app, &mut ci, t),
             CardKind::Comment(id) => comment_card(app, &mut ci, id, active, t),
-            CardKind::Revision(id) => revision_card(app, &mut ci, id, t),
+            CardKind::Revision(id) => revision_card(app, &mut ci, id, t, &all_revs),
         }
         let bg = ui.interact(r, Id::unique(("card", i)), Sense::click());
         if bg.clicked() {
@@ -966,7 +978,7 @@ fn comment_card(app: &mut App, ui: &mut Ui, id: u32, active: bool, t: f64) {
             label(ui, &nice_date(&c.date), 12.0, TEXT3);
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_button(ui, "more_vert", "More options", false, true).clicked() {
+            if icon_button(ui, "more_vert", "More options", false, !app.ed.readonly()).clicked() {
                 app.ui.edit_comment = Some((id, c.text.clone()));
             }
             if icon_button(ui, "check", "Mark as resolved and hide discussion", false, !app.ed.readonly()).clicked() {
@@ -1016,12 +1028,15 @@ fn comment_card(app: &mut App, ui: &mut Ui, id: u32, active: bool, t: f64) {
             app.ed.begin(EditKind::Other, t);
             let author = app.settings.author.clone();
             if let Some(cm) = app.ed.doc.comment_mut(id) {
-                cm.replies.push(CommentReply { author, date: crate::editor::now_string(), text: txt.trim().to_string() });
+                cm.replies.push(CommentReply { author, date: crate::editor::iso_now(), text: txt.trim().to_string() });
             }
             app.ed.changed();
             txt.clear();
         }
         app.ui.reply_text.insert(id, txt);
+    }
+    if (resolve || delete) && app.ed.readonly() {
+        return;
     }
     if resolve {
         app.ed.begin(EditKind::Other, t);
@@ -1035,8 +1050,7 @@ fn comment_card(app: &mut App, ui: &mut Ui, id: u32, active: bool, t: f64) {
     }
 }
 
-fn revision_card(app: &mut App, ui: &mut Ui, id: u32, t: f64) {
-    let revs = app.ed.all_revisions();
+fn revision_card(app: &mut App, ui: &mut Ui, id: u32, t: f64, revs: &[(Revision, String, Pos)]) {
     let items: Vec<_> = revs.iter().filter(|(r, _, _)| r.id == id).collect();
     let Some((rv, _, _)) = items.first() else { return };
     let rv = rv.clone();
@@ -1206,7 +1220,7 @@ fn selection_actions(app: &mut App, ui: &mut Ui, clip: Rect) {
 }
 
 fn hr_page(app: &App) -> usize {
-    app.ed.layout.lines.iter().find(|l| l.story == app.ed.sel.head.story && l.pidx == app.ed.sel.head.p).map(|l| l.page).unwrap_or(0)
+    app.ed.layout.para_lines.get(&(app.ed.sel.head.story, app.ed.sel.head.p)).and_then(|v| v.first()).map(|&i| app.ed.layout.lines[i].page).unwrap_or(0)
 }
 
 fn image_toolbar(app: &mut App, ui: &mut Ui, clip: Rect) {

@@ -4,12 +4,42 @@ use crate::model::*;
 
 pub const KINDS: &[&str] = &["Website", "Book", "Journal article", "Newspaper article", "Film", "Other"];
 
+/// Contributors as (first, last). Someone known by one name has it as the last name.
 fn names(src: &CitationSource) -> Vec<(String, String)> {
-    src.contributors.iter().filter(|(f, l)| !f.trim().is_empty() || !l.trim().is_empty()).map(|(f, l)| (f.trim().to_string(), l.trim().to_string())).collect()
+    src.contributors
+        .iter()
+        .map(|(f, l)| (f.trim().to_string(), l.trim().to_string()))
+        .filter(|(f, l)| !f.is_empty() || !l.is_empty())
+        .map(|(f, l)| if l.is_empty() { (String::new(), f) } else { (f, l) })
+        .collect()
 }
 
+/// "Last, First" (or just the name when there is one).
+fn inverted(n: &(String, String)) -> String {
+    if n.0.is_empty() { n.1.clone() } else { format!("{}, {}", n.1, n.0) }
+}
+
+/// "First Last" (or just the name when there is one).
+fn natural(n: &(String, String)) -> String {
+    if n.0.is_empty() { n.1.clone() } else { format!("{} {}", n.0, n.1) }
+}
+
+/// The year of a date as typed: the first run of four digits ("2020-05-01", "May 1, 2020").
 fn year(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_digit()).collect::<String>().chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>()
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let j = (i..b.len()).find(|&k| !b[k].is_ascii_digit()).unwrap_or(b.len());
+            if j - i == 4 {
+                return s[i..j].to_string();
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    String::new()
 }
 
 fn initials(first: &str) -> String {
@@ -63,9 +93,9 @@ pub fn entry(src: &CitationSource, fmt: CitationFormat) -> Vec<(String, bool)> {
         CitationFormat::Mla => {
             let who = match n.len() {
                 0 => String::new(),
-                1 => format!("{}, {}. ", n[0].1, n[0].0),
-                2 => format!("{}, {}, and {} {}. ", n[0].1, n[0].0, n[1].0, n[1].1),
-                _ => format!("{}, {}, et al. ", n[0].1, n[0].0),
+                1 => format!("{}. ", inverted(&n[0])),
+                2 => format!("{}, and {}. ", inverted(&n[0]), natural(&n[1])),
+                _ => format!("{}, et al. ", inverted(&n[0])),
             };
             push(&mut out, who.replace("..", "."), false);
             if src.kind == "Book" || src.kind == "Film" {
@@ -149,9 +179,9 @@ pub fn entry(src: &CitationSource, fmt: CitationFormat) -> Vec<(String, bool)> {
         CitationFormat::Chicago => {
             let who = match n.len() {
                 0 => String::new(),
-                1 => format!("{}, {}. ", n[0].1, n[0].0),
-                2 => format!("{}, {}, and {} {}. ", n[0].1, n[0].0, n[1].0, n[1].1),
-                _ => format!("{}, {}, et al. ", n[0].1, n[0].0),
+                1 => format!("{}. ", inverted(&n[0])),
+                2 => format!("{}, and {}. ", inverted(&n[0]), natural(&n[1])),
+                _ => format!("{}, et al. ", inverted(&n[0])),
             };
             push(&mut out, who.replace("..", "."), false);
             let y = if y.is_empty() { "n.d.".to_string() } else { y };
@@ -225,4 +255,23 @@ pub fn bibliography(doc: &Document) -> Vec<Block> {
         out.push(Block::Para(p));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn year_and_single_names() {
+        assert_eq!(year("2020-05-01"), "2020");
+        assert_eq!(year("May 1, 2020"), "2020");
+        assert_eq!(year("n.d."), "");
+        let mut src = CitationSource::default();
+        src.contributors = vec![("Plato".into(), String::new())];
+        src.published = "2020-05-01".into();
+        src.title = "Republic".into();
+        assert_eq!(in_text(&src, CitationFormat::Apa, ""), "(Plato, 2020)");
+        let e: String = entry(&src, CitationFormat::Mla).into_iter().map(|r| r.0).collect();
+        assert!(e.starts_with("Plato. "), "{e}");
+    }
 }

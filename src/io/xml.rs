@@ -152,7 +152,8 @@ pub fn parse(src: &str) -> Result<El, String> {
                         "gt" => ">".into(),
                         "quot" => "\"".into(),
                         "apos" => "'".into(),
-                        _ => String::new(),
+                        // an entity we can't resolve (DTD-defined): keep it as written
+                        other => format!("&{other};"),
                     },
                 };
                 push_text(&mut stack, &s);
@@ -173,6 +174,8 @@ pub fn parse(src: &str) -> Result<El, String> {
 // ------------------------------------------------------------------ writing
 
 /// Escape text / attribute content. Drops characters that are illegal in XML 1.0.
+/// Tabs and line breaks become character references so they survive attribute value
+/// normalization (alt text, author names) as well as in text.
 pub fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
@@ -181,12 +184,59 @@ pub fn esc(s: &str) -> String {
             '<' => o.push_str("&lt;"),
             '>' => o.push_str("&gt;"),
             '"' => o.push_str("&quot;"),
-            '\t' | '\n' | '\r' => o.push(c),
+            '\t' => o.push_str("&#9;"),
+            '\n' => o.push_str("&#10;"),
+            '\r' => o.push_str("&#13;"),
             c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
             c => o.push(c),
         }
     }
     o
+}
+
+/// Text of an XML part: UTF-8, or UTF-16 when it starts with a byte order mark.
+pub fn decode(b: &[u8]) -> String {
+    let utf16 = |be: bool| {
+        let units: Vec<u16> = b[2..].chunks_exact(2).map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match b {
+        [0xFF, 0xFE, ..] => utf16(false),
+        [0xFE, 0xFF, ..] => utf16(true),
+        _ => String::from_utf8_lossy(b).into_owned(),
+    }
+}
+
+/// Largest single part and total unpacked size accepted from a zip package.
+const MAX_PART: u64 = 256 * 1024 * 1024;
+const MAX_TOTAL: u64 = 1024 * 1024 * 1024;
+
+/// Unpack every file of a zip package (names lower-cased, leading '/' removed), with
+/// limits that don't trust the sizes the archive claims.
+pub fn unzip(bytes: &[u8], what: &str) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
+    use std::io::Read;
+    let mut a = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| format!("Not a valid {what} file ({e})"))?;
+    let mut files = std::collections::HashMap::new();
+    let mut total = 0u64;
+    for i in 0..a.len() {
+        let f = a.by_index(i).map_err(|e| e.to_string())?;
+        if f.is_dir() {
+            continue;
+        }
+        let name = f.name().map(|n| n.trim_start_matches('/').to_lowercase()).unwrap_or_default();
+        let mut v = Vec::with_capacity(f.size().min(16 * 1024 * 1024) as usize);
+        f.take(MAX_PART + 1).read_to_end(&mut v).map_err(|e| e.to_string())?;
+        if v.len() as u64 > MAX_PART {
+            // too large to be a real document part: skip it
+            continue;
+        }
+        total += v.len() as u64;
+        if total > MAX_TOTAL {
+            return Err(format!("This {what} file is too large to open."));
+        }
+        files.insert(name, v);
+    }
+    Ok(files)
 }
 
 /// FNV-1a 64-bit (stable across builds; used to detect external edits).
@@ -209,5 +259,24 @@ mod tests {
         assert_eq!(e.text(), " a & bA");
         assert_eq!(e.flag("b"), Some(false));
         assert_eq!(esc("<a&\"\u{1}"), "&lt;a&amp;&quot;");
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    #[test]
+    fn utf16_parts_entities_and_attr_newlines() {
+        let src = "<a x=\"1\">h\u{e9}</a>";
+        let mut le = vec![0xFF, 0xFE];
+        le.extend(src.encode_utf16().flat_map(|u| u.to_le_bytes()));
+        let mut be = vec![0xFE, 0xFF];
+        be.extend(src.encode_utf16().flat_map(|u| u.to_be_bytes()));
+        assert_eq!(parse(&decode(&le)).unwrap().text(), "h\u{e9}");
+        assert_eq!(parse(&decode(&be)).unwrap().text(), "h\u{e9}");
+        assert_eq!(parse("<a>&nbsp;x</a>").unwrap().text(), "&nbsp;x");
+        let e = parse(&format!("<a t=\"{}\"/>", esc("line1\nline2"))).unwrap();
+        assert_eq!(e.attr("t"), Some("line1\nline2"));
     }
 }

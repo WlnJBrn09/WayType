@@ -2,7 +2,6 @@
 
 use egui::{pos2, vec2, Align2, Color32, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 
-use crate::actions::Action;
 use crate::app::{now, parse_in, App, ColorTarget, Dialog, Screen};
 use crate::editor::EditKind;
 use crate::model::*;
@@ -86,6 +85,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(d) = app.ui.dialog.clone() else { return };
     let t = now(ctx);
     let mut keep: Option<Dialog> = Some(d.clone());
+    let disc = std::mem::discriminant(&d);
     match d {
         Dialog::PageSetup { mut pageless, mut apply, mut landscape, mut size, mut color, mut m } => {
             let (res, close) = modal(ctx, "page_setup", "Page setup", 560.0, |ui| {
@@ -226,11 +226,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             if close || res == Some(0) {
                 keep = None;
             } else if res == Some(1) {
-                app.insert_page_numbers(header, !first, t);
-                let si = app.ed.current_section();
-                app.ed.begin(EditKind::Other, t);
-                app.ed.tab_mut().section_mut(si).page_start = if cont { None } else { start.trim().parse().ok() };
-                app.ed.changed();
+                app.insert_page_numbers(header, !first, Some(if cont { None } else { start.trim().parse().ok() }), t);
                 keep = None;
             } else {
                 keep = Some(Dialog::PageNumbers { header, first, start, cont });
@@ -324,15 +320,21 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 footer(ui, &[("Cancel", false), ("OK", true)])
             });
             if close || res == Some(0) {
-                keep = None;
+                // back to the dialog that opened the picker, if any
+                keep = app.ui.dialog_parent.take();
             } else if res == Some(1) {
                 let c = Rgb::from_hex(&hex).unwrap_or_else(|| crate::ui_chrome::hsv_to_rgb(h, s, v));
                 app.settings.recent_colors.retain(|x| *x != (c.0, c.1, c.2));
                 app.settings.recent_colors.insert(0, (c.0, c.1, c.2));
                 app.settings.recent_colors.truncate(9);
                 app.settings.save();
-                apply_color(app, target, c, t);
-                keep = None;
+                keep = match app.ui.dialog_parent.take() {
+                    Some(parent) => Some(give_color(parent, target, c)),
+                    None => {
+                        apply_color(app, target, c, t);
+                        None
+                    }
+                };
             } else {
                 keep = Some(Dialog::CustomColor { target, hex, h, s, v });
             }
@@ -600,12 +602,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     let story = app.ed.sel.head.story;
                     // apply bg to all selected cells
                     let (s, e) = app.ed.sel.ordered();
+                    // a selection reaching into another table only applies to this cell
                     let (r0, c0, r1, c1) = match (s.p.cell, e.p.cell) {
-                        (Some((ra, ca, _)), Some((rb, cb, _))) => (ra.min(rb) as usize, ca.min(cb) as usize, ra.max(rb) as usize, ca.max(cb) as usize),
+                        (Some((ra, ca, _)), Some((rb, cb, _))) if s.p.block as usize == b && e.p.block as usize == b && s.story == e.story => {
+                            (ra.min(rb) as usize, ca.min(cb) as usize, ra.max(rb) as usize, ca.max(cb) as usize)
+                        }
                         _ => (r, c, r, c),
                     };
                     app.ed.begin(EditKind::Other, t);
                     if let Some(tb) = app.ed.table_mut(story, b) {
+                        let r1 = r1.min(tb.rows.len().saturating_sub(1));
+                        let c1 = c1.min(tb.ncols().saturating_sub(1));
                         tb.border_color = border_color;
                         if let Ok(v) = border_w.trim().parse::<f32>() {
                             tb.border_width = v.clamp(0.0, 6.0);
@@ -624,8 +631,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             }
                         }
                         for rr in r0..=r1 {
-                            if let Some(v) = parse_in(&row_h) {
-                                tb.rows[rr].min_height = v.max(0.0);
+                            if let (Some(v), Some(row)) = (parse_in(&row_h), tb.rows.get_mut(rr)) {
+                                row.min_height = v.max(0.0);
                             }
                             for cc in c0..=c1 {
                                 if let Some(cell) = tb.rows.get_mut(rr).and_then(|row| row.cells.get_mut(cc)) {
@@ -688,9 +695,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 keep = None;
             } else if res == Some(1) {
                 let sel = if range == 1 { parse_ranges(&custom, pages) } else { (1..=pages).collect() };
-                keep = None;
-                app.ui.dialog = None;
-                do_print(app, ctx, dest, &printers, sel);
+                if sel.is_empty() {
+                    // don't quietly print everything for a range that names no page
+                    app.toast(ctx, format!("Enter pages between 1 and {pages}, like 1-5, 8"));
+                    keep = Some(Dialog::Print { range, custom, dest, printers, scale });
+                } else {
+                    keep = None;
+                    app.ui.dialog = None;
+                    do_print(app, ctx, dest, &printers, sel, scale);
+                }
             } else {
                 keep = Some(Dialog::Print { range, custom, dest, printers, scale });
             }
@@ -725,8 +738,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
             if let Some(i) = pick {
                 let doc = crate::templates::build_template(i);
-                app.new_doc(doc);
                 keep = None;
+                app.ui.dialog = None;
+                app.leave_doc(ctx, crate::filepick::AfterSave::NewDoc(Box::new(doc)));
             } else if close {
                 keep = None;
             }
@@ -1171,12 +1185,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 keep = None;
             } else if res == Some(0) || res == Some(2) {
                 keep = None;
-                let after = if then == Some(Action::Home) { crate::filepick::AfterSave::Home } else { crate::filepick::AfterSave::Quit };
+                let after = then;
                 if res == Some(2) {
                     // saves now, or after the file dialog closes
                     app.save_then(ctx, false, after);
                 } else {
-                    app.ed.saved_rev = app.ed.rev;
+                    app.ed.mark_saved();
                     app.after_save(ctx, after);
                 }
             }
@@ -1219,6 +1233,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
         }
     }
+    // a different dialog opened from inside this one (custom colour, an error message, ...)
+    // replaces it instead of being overwritten
+    let replaced = app.ui.dialog.as_ref().map(|nd| std::mem::discriminant(nd) != disc).unwrap_or(false);
+    if replaced {
+        // the custom colour picker hands its colour back to this dialog
+        if matches!(app.ui.dialog, Some(Dialog::CustomColor { target: ColorTarget::Border | ColorTarget::CellBg, .. })) {
+            app.ui.dialog_parent = keep;
+        }
+        return;
+    }
     if app.ui.dialog.is_some() || keep.is_none() {
         let was_open = app.ui.dialog.is_some();
         app.ui.dialog = keep;
@@ -1255,7 +1279,7 @@ fn color_swatch(app: &mut App, ui: &mut Ui, c: &mut Rgb, target: ColorTarget) ->
     let mut changed = false;
     if open {
         let rr = crate::ui_popup::surface(ui.ctx(), id.with("pop"), r.left_bottom() + vec2(0.0, 4.0), 240.0, |ui| {
-            if let Some(v) = crate::ui_chrome::color_palette(app, ui, false) {
+            if let Some(v) = crate::ui_chrome::color_palette(app, ui, target) {
                 *c = v.unwrap_or(match target {
                     ColorTarget::PageColor | ColorTarget::CellBg => Rgb::WHITE,
                     _ => Rgb::BLACK,
@@ -1287,8 +1311,19 @@ fn apply_color(app: &mut App, target: ColorTarget, c: Rgb, t: f64) {
             }
             app.ed.changed();
         }
+        // these colour a dialog's fields: see `give_color`
+        ColorTarget::CellBg | ColorTarget::Border => {}
+    }
+}
+
+/// Put a colour picked in the custom colour dialog into the dialog that asked for it.
+fn give_color(mut d: Dialog, target: ColorTarget, c: Rgb) -> Dialog {
+    match (&mut d, target) {
+        (Dialog::TableProps { border_color, .. }, ColorTarget::Border) | (Dialog::Borders { color: border_color, .. }, ColorTarget::Border) => *border_color = c,
+        (Dialog::TableProps { bg, .. }, ColorTarget::CellBg) | (Dialog::Borders { bg, .. }, ColorTarget::CellBg) => *bg = if c == Rgb::WHITE { None } else { Some(c) },
         _ => {}
     }
+    d
 }
 
 fn parse_ranges(s: &str, max: usize) -> Vec<usize> {
@@ -1297,10 +1332,9 @@ fn parse_ranges(s: &str, max: usize) -> Vec<usize> {
         let part = part.trim();
         if let Some((a, b)) = part.split_once('-') {
             if let (Ok(a), Ok(b)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
-                for p in a.min(b)..=b.max(a) {
-                    if p >= 1 && p <= max {
-                        out.push(p);
-                    }
+                // only the pages that exist (a huge typed range mustn't loop forever)
+                for p in a.min(b).max(1)..=b.max(a).min(max) {
+                    out.push(p);
                 }
             }
         } else if let Ok(p) = part.parse::<usize>() {
@@ -1311,7 +1345,7 @@ fn parse_ranges(s: &str, max: usize) -> Vec<usize> {
     }
     out.sort();
     out.dedup();
-    if out.is_empty() { (1..=max).collect() } else { out }
+    out
 }
 
 fn print_preview(app: &mut App, ui: &mut Ui, r: Rect, ctx: &egui::Context) {
@@ -1353,8 +1387,10 @@ fn print_preview(app: &mut App, ui: &mut Ui, r: Rect, ctx: &egui::Context) {
     app.ed.sel_image = saved_img;
 }
 
-fn do_print(app: &mut App, ctx: &egui::Context, dest: usize, printers: &[String], pages: Vec<usize>) {
-    let bytes = match crate::io::pdf::write_pages(&app.ed.doc, &mut app.measure, ctx, Some(app.ed.tab), Some(&pages)) {
+fn do_print(app: &mut App, ctx: &egui::Context, dest: usize, printers: &[String], pages: Vec<usize>, scale: f32) {
+    // scaling is offered for printers only
+    let scale = if dest == 0 { 1.0 } else { scale };
+    let bytes = match crate::io::pdf::write_pages(&app.ed.doc, &mut app.measure, ctx, Some(app.ed.tab), Some(&pages), scale) {
         Ok(b) => b,
         Err(e) => {
             app.ui.dialog = Some(Dialog::Message { title: "Print failed".into(), body: e });

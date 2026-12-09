@@ -143,7 +143,7 @@ pub fn adjust(rgba: &mut image::RgbaImage, obj: &ImageObj) {
 
 /// Paint a texture into `rect` rotated by `deg` degrees around its center, with crop uv.
 pub fn paint_image(painter: &Painter, tex: &TextureHandle, rect: Rect, obj: &ImageObj) {
-    let [l, t, r, b] = obj.crop;
+    let [l, t, r, b] = obj.crop_fracs();
     let uv = Rect::from_min_max(pos2(l, t), pos2(1.0 - r, 1.0 - b));
     if obj.rotation.abs() < 0.01 {
         painter.image(tex.id(), rect, uv, Color32::WHITE);
@@ -251,7 +251,7 @@ pub fn paint_doc(ui: &egui::Ui, painter: &Painter, ed: &Editor, view: &View, cli
         } else {
             vec![]
         };
-        for l in layout.lines.iter().filter(|l| l.page == pi) {
+        for (_, l) in layout.lines_on_page(pi) {
             let dim_body = o.hf_mode && matches!(l.story, Story::Body | Story::Footnote(_));
             let _ = dim_body;
             for f in &l.frags {
@@ -304,7 +304,7 @@ pub fn paint_doc(ui: &egui::Ui, painter: &Painter, ed: &Editor, view: &View, cli
         }
 
         // text
-        for l in layout.lines.iter().filter(|l| l.page == pi) {
+        for (_, l) in layout.lines_on_page(pi) {
             if !clip.intersects(Rect::from_min_max(to(l.x - 40.0, l.y), to(l.x + l.w + 40.0, l.y + l.h + 4.0))) {
                 continue;
             }
@@ -510,7 +510,7 @@ fn paint_frag(p: &Painter, ctx: &egui::Context, ed: &Editor, f: &Frag, l: &LineB
         }
         _ => {}
     }
-    if (f.underline || f.strike) && matches!(f.kind, FragKind::Text | FragKind::Space | FragKind::Tab) && f.w > 0.0 {
+    if (f.underline || f.strike || checked) && matches!(f.kind, FragKind::Text | FragKind::Space | FragKind::Tab) && f.w > 0.0 {
         let th = (f.size * 0.07 * s).max(1.0);
         if f.underline {
             let y = base + f.size * 0.13;
@@ -576,7 +576,8 @@ fn paint_watermark(p: &Painter, ctx: &egui::Context, ed: &Editor, wm: &Watermark
     if !wm.text.is_empty() {
         let fam = crate::fonts::FontKey::new(&wm.font, false, false).family();
         let col = c32(wm.color).gamma_multiply(wm.opacity.clamp(0.05, 1.0));
-        let galley = p.layout_no_wrap(wm.text.clone(), FontId::new(wm.size * s, fam), col);
+        let size = if wm.size.is_finite() { wm.size.clamp(1.0, 1000.0) } else { 72.0 };
+        let galley = p.layout_no_wrap(wm.text.clone(), FontId::new(size * s, fam), col);
         let size = galley.size();
         let angle = if wm.diagonal { -45f32.to_radians() } else { 0.0 };
         let c = pr.center();
@@ -619,7 +620,7 @@ pub fn hit_test(ed: &Editor, view: &View, sp: Pos2, hf_mode: bool) -> Option<Hit
         Zone::Body
     } else if y < pg.content_top - 4.0 {
         Zone::Header
-    } else if y > pg.content_bottom + 4.0 && !layout.lines.iter().any(|l| l.page == page && matches!(l.story, Story::Footnote(_)) && y >= l.y && y <= l.y + l.h) {
+    } else if y > pg.content_bottom + 4.0 && !layout.lines_on_page(page).any(|(_, l)| matches!(l.story, Story::Footnote(_)) && y >= l.y && y <= l.y + l.h) {
         Zone::Footer
     } else {
         Zone::Body
@@ -642,8 +643,8 @@ pub fn hit_test(ed: &Editor, view: &View, sp: Pos2, hf_mode: bool) -> Option<Hit
         }
     };
     let mut best: Option<(usize, f32)> = None;
-    for (i, l) in layout.lines.iter().enumerate() {
-        if l.page != page || !allowed(&l.story) || matches!(l.kind, LineKind::SectionMark(_)) {
+    for (i, l) in layout.lines_on_page(page) {
+        if !allowed(&l.story) || matches!(l.kind, LineKind::SectionMark(_)) {
             continue;
         }
         if hf_mode {

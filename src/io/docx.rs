@@ -8,7 +8,7 @@
 //! parsed and the extras are merged back where they still apply.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -234,7 +234,7 @@ impl<'a> W<'a> {
         if s.is_empty() { s } else { format!("<w:rPr>{s}</w:rPr>") }
     }
 
-    fn ppr_inner(&self, pp: &ParaProps, style: Option<StyleId>, list: Option<&ListItem>, hrule: bool) -> String {
+    fn ppr_inner(&self, pp: &ParaProps, style: Option<StyleId>, list: Option<&ListItem>, _hrule: bool) -> String {
         let mut s = String::new();
         if let Some(st) = style {
             if st != StyleId::Normal {
@@ -264,8 +264,6 @@ impl<'a> W<'a> {
                 }
             };
             s += &format!("<w:pBdr>{}{}{}{}</w:pBdr>", side(b.top, "top"), side(b.left, "left"), side(b.bottom, "bottom"), side(b.right, "right"));
-        } else if hrule {
-            s += "<w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"1\" w:color=\"A0A0A0\"/></w:pBdr>";
         }
         if let Some(c) = pp.shading {
             s += &format!("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"{}\"/>", c.hex());
@@ -317,9 +315,6 @@ impl<'a> W<'a> {
         let mut refs_f = String::new();
         for (header, kindhf, ty) in [(true, HfKind::Default, "default"), (true, HfKind::First, "first"), (false, HfKind::Default, "default"), (false, HfKind::First, "first")] {
             let Some(hf) = sec.hf(header, kindhf) else { continue };
-            if kindhf == HfKind::First && !sec.different_first {
-                continue;
-            }
             self.hdr_n += 1;
             let n = self.hdr_n;
             let (tag, file, rel_ty, ct) = if header {
@@ -411,10 +406,12 @@ impl<'a> W<'a> {
         }
         let hb = self.bm_id;
         let mut i = 0;
+        // bookmarks and equations stay outside hyperlinks
+        let link_of = |r: &Run| if matches!(r.inline.as_deref(), Some(Inline::Bookmark(_) | Inline::Equation(_))) { None } else { r.link.clone() };
         while i < p.runs.len() {
-            let link = p.runs[i].link.clone();
+            let link = link_of(&p.runs[i]);
             let mut j = i;
-            while j < p.runs.len() && p.runs[j].link == link {
+            while j < p.runs.len() && link_of(&p.runs[j]) == link {
                 j += 1;
             }
             if let Some(l) = &link {
@@ -480,21 +477,30 @@ impl<'a> W<'a> {
     fn run(&mut self, out: &mut String, r: &Run, link: bool) {
         self.comment_transitions(out, &r.comments);
         // bookmarks are paragraph-level markers
+        let deleted = matches!(&r.rev, Some(Revision { kind: RevKind::Delete, .. }));
+        let rev_open = |w: &mut Self| {
+            r.rev.as_ref().map(|rev| {
+                w.rev_id += 1;
+                let tag = if deleted { "del" } else { "ins" };
+                let date = valid_date(&rev.date).map(|d| format!(" w:date=\"{d}\"")).unwrap_or_default();
+                format!("<w:{tag} w:id=\"{}\" w:author=\"{}\"{date}>", w.rev_id, esc(&rev.author))
+            })
+        };
+        let rev_close = if r.rev.is_none() { "" } else if deleted { "</w:del>" } else { "</w:ins>" };
         if let Some(Inline::Bookmark(name)) = r.inline.as_deref() {
+            let open = rev_open(self).unwrap_or_default();
             self.bm_id += 1;
-            out.push_str(&format!("<w:bookmarkStart w:id=\"{0}\" w:name=\"{1}\"/><w:bookmarkEnd w:id=\"{0}\"/>", self.bm_id, esc(name)));
+            out.push_str(&format!("{open}<w:bookmarkStart w:id=\"{0}\" w:name=\"{1}\"/><w:bookmarkEnd w:id=\"{0}\"/>{rev_close}", self.bm_id, esc(name)));
             return;
         }
         if let Some(Inline::Equation(src)) = r.inline.as_deref() {
-            out.push_str(&format!("<m:oMath><m:r><m:t>{}</m:t></m:r></m:oMath>", esc(&crate::equation::display_text(src))));
+            // a tracked equation: the revision wraps its math runs
+            let open = rev_open(self).unwrap_or_default();
+            out.push_str(&format!("<m:oMath>{open}<m:r><m:t>{}</m:t></m:r>{rev_close}</m:oMath>", esc(&crate::equation::display_text(src))));
             return;
         }
-        let deleted = matches!(&r.rev, Some(Revision { kind: RevKind::Delete, .. }));
-        if let Some(rev) = &r.rev {
-            self.rev_id += 1;
-            let tag = if deleted { "del" } else { "ins" };
-            let date = valid_date(&rev.date).map(|d| format!(" w:date=\"{d}\"")).unwrap_or_default();
-            out.push_str(&format!("<w:{tag} w:id=\"{}\" w:author=\"{}\"{date}>", self.rev_id, esc(&rev.author)));
+        if let Some(o) = rev_open(self) {
+            out.push_str(&o);
         }
         let extra = match r.inline.as_deref() {
             Some(Inline::FootnoteRef(_)) => "<w:vertAlign w:val=\"superscript\"/>",
@@ -794,6 +800,9 @@ impl<'a> W<'a> {
             }
             self.blocks_flat(&mut out, &tab.blocks[start..]);
         }
+        if !matches!(self.doc().tabs.last().and_then(|t| t.blocks.last()), Some(Block::Para(_)) | None) {
+            out.push_str("<w:p/>");
+        }
         self.close_comments(&mut out);
         let (sec, kind) = cur.unwrap_or((Section::default(), BreakKind::NextPage));
         let sp = self.sect_pr(&sec, kind);
@@ -856,8 +865,9 @@ impl<'a> W<'a> {
             for l in 0..9u8 {
                 let (fmt, text) = level_format(def, l);
                 let rpr = if fmt == "bullet" { "<w:rPr><w:rFonts w:ascii=\"Arimo\" w:hAnsi=\"Arimo\" w:cs=\"Arimo\" w:hint=\"default\"/><w:u w:val=\"none\"/></w:rPr>" } else { "<w:rPr><w:u w:val=\"none\"/></w:rPr>" };
+                let start = if l == 0 { def.start.unwrap_or(1) } else { 1 };
                 s += &format!(
-                    "<w:lvl w:ilvl=\"{l}\"><w:start w:val=\"1\"/><w:numFmt w:val=\"{fmt}\"/><w:lvlText w:val=\"{}\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"{}\" w:hanging=\"360\"/></w:pPr>{rpr}</w:lvl>",
+                    "<w:lvl w:ilvl=\"{l}\"><w:start w:val=\"{start}\"/><w:numFmt w:val=\"{fmt}\"/><w:lvlText w:val=\"{}\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"{}\" w:hanging=\"360\"/></w:pPr>{rpr}</w:lvl>",
                     esc(&text),
                     720 * (l as i64 + 1)
                 );
@@ -1044,7 +1054,8 @@ pub fn write(doc: &Document) -> Res<Vec<u8>> {
         next_rev: doc.next_rev,
         media,
     };
-    let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    // U+FFFE/U+FFFF can't appear in XML: write them as JSON escapes
+    let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?.replace('\u{FFFE}', "\\ufffe").replace('\u{FFFF}', "\\uffff");
     let item = format!("{XML_DECL}<wt:waytype xmlns:wt=\"{PAYLOAD_NS}\">{}</wt:waytype>", esc(&json));
     let item_props = format!(
         "{XML_DECL}<ds:datastoreItem ds:itemID=\"{{6A3D2B1C-0F4E-4B7A-9C51-57A7E1D0A001}}\" xmlns:ds=\"http://schemas.openxmlformats.org/officeDocument/2006/customXml\"><ds:schemaRefs><ds:schemaRef ds:uri=\"{PAYLOAD_NS}\"/></ds:schemaRefs></ds:datastoreItem>"
@@ -1136,25 +1147,13 @@ struct Pkg {
 
 impl Pkg {
     fn open(bytes: &[u8]) -> Res<Pkg> {
-        let mut a = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("Not a valid .docx file ({e})"))?;
-        let mut files = HashMap::new();
-        for i in 0..a.len() {
-            let mut f = a.by_index(i).map_err(|e| e.to_string())?;
-            if f.is_dir() || f.size() > 512 * 1024 * 1024 {
-                continue;
-            }
-            let mut v = Vec::with_capacity(f.size() as usize);
-            f.read_to_end(&mut v).map_err(|e| e.to_string())?;
-            let name = f.name().map(|n| n.to_string()).unwrap_or_default();
-            files.insert(name.trim_start_matches('/').to_lowercase(), v);
-        }
-        Ok(Pkg { files })
+        Ok(Pkg { files: crate::io::xml::unzip(bytes, ".docx")? })
     }
     fn get(&self, p: &str) -> Option<&[u8]> {
         self.files.get(&p.trim_start_matches('/').to_lowercase()).map(|v| v.as_slice())
     }
     fn text(&self, p: &str) -> Option<String> {
-        self.get(p).map(|b| String::from_utf8_lossy(b).to_string())
+        self.get(p).map(crate::io::xml::decode)
     }
     fn xml(&self, p: &str) -> Option<El> {
         self.text(p).and_then(|s| parse(&s).ok())
@@ -1209,6 +1208,7 @@ struct StyleInfo {
 
 #[derive(Clone)]
 struct LvlInfo {
+    start: Option<u32>,
     fmt: String,
     text: String,
     left: Option<f32>,
@@ -1609,6 +1609,7 @@ impl<'a> Rd<'a> {
             for l in a.kids("lvl") {
                 let ind = l.child("pPr").and_then(|p| p.child("ind"));
                 lv.push(LvlInfo {
+                    start: l.val("start").and_then(|v| v.parse().ok()),
                     fmt: l.val("numFmt").unwrap_or("decimal").to_string(),
                     text: l.val("lvlText").unwrap_or("").to_string(),
                     left: twip(ind.and_then(|i| i.attr_f("w:left").or_else(|| i.attr_f("w:start")))),
@@ -1657,6 +1658,11 @@ impl<'a> Rd<'a> {
             (ListKind::Numbered, p)
         };
         let id = self.doc.new_list(kind, preset);
+        if kind == ListKind::Numbered {
+            if let Some(d) = self.doc.lists.get_mut(&id) {
+                d.start = l0.start.filter(|s| *s != 1);
+            }
+        }
         self.num_list.insert(num_id.to_string(), id);
         Some(id)
     }
@@ -1675,16 +1681,38 @@ impl<'a> Rd<'a> {
                 }
             }
         }
+        let comments: Vec<&El> = x.kids("comment").collect();
+        let pid_of = |c: &El| c.kids("p").last().and_then(|p| p.attr("w14:paraId")).unwrap_or("").to_string();
+        // the thread a comment belongs to: its top-most ancestor (replies may come first)
+        let known: std::collections::HashSet<String> = comments.iter().map(|c| pid_of(c)).filter(|p| !p.is_empty()).collect();
+        let root_of = |pid: &str| -> Option<String> {
+            let mut cur = pid.to_string();
+            let mut found = None;
+            for _ in 0..64 {
+                match ext.get(&cur).and_then(|e| e.1.clone()).filter(|p| known.contains(p) && *p != cur) {
+                    Some(p) => {
+                        found = Some(p.clone());
+                        cur = p;
+                    }
+                    None => break,
+                }
+            }
+            found
+        };
         let mut by_para: HashMap<String, u32> = HashMap::new();
         let mut next = 1u32;
-        for c in x.kids("comment") {
+        // thread starters first, so replies always find them
+        let mut order: Vec<&El> = comments.iter().copied().filter(|c| { let p = pid_of(c); p.is_empty() || root_of(&p).is_none() }).collect();
+        order.extend(comments.iter().copied().filter(|c| { let p = pid_of(c); !p.is_empty() && root_of(&p).is_some() }));
+        for c in order {
             let did = c.attr("w:id").unwrap_or("").to_string();
             let author = c.attr("w:author").unwrap_or("").to_string();
             let date = c.attr("w:date").unwrap_or("").to_string();
             let paras: Vec<&El> = c.kids("p").collect();
             let text = paras.iter().map(|p| p.text()).collect::<Vec<_>>().join("\n").trim().to_string();
-            let pid = paras.last().and_then(|p| p.attr("w14:paraId")).unwrap_or("").to_string();
-            let (done, parent) = ext.get(&pid).cloned().unwrap_or((false, None));
+            let pid = pid_of(c);
+            let done = ext.get(&pid).map(|e| e.0).unwrap_or(false);
+            let parent = if pid.is_empty() { None } else { root_of(&pid) };
             if let Some(parent_id) = parent.as_ref().and_then(|pp| by_para.get(pp)).copied() {
                 if let Some(pc) = self.doc.comment_mut(parent_id) {
                     pc.replies.push(CommentReply { author, date, text });
@@ -1699,7 +1727,9 @@ impl<'a> Rd<'a> {
             next += 1;
             self.doc.comments.push(Comment { id, author, date, text, replies: vec![], resolved: done, quote: String::new() });
             self.comment_map.insert(did, id);
-            by_para.insert(pid, id);
+            if !pid.is_empty() {
+                by_para.insert(pid, id);
+            }
         }
         self.doc.next_comment = next;
     }
@@ -2473,7 +2503,7 @@ fn find_payload(pkg: &Pkg) -> Option<Payload> {
     let mut names: Vec<&String> = pkg.files.keys().filter(|k| k.starts_with("customxml/item") && !k.contains("props") && k.ends_with(".xml")).collect();
     names.sort();
     for n in names {
-        let s = String::from_utf8_lossy(pkg.files.get(n)?).to_string();
+        let s = crate::io::xml::decode(pkg.files.get(n)?);
         if !s.contains(PAYLOAD_NS) {
             continue;
         }
@@ -2538,7 +2568,7 @@ pub fn read(bytes: &[u8]) -> Res<Document> {
             return Ok(from_payload(find_payload(&pkg).unwrap(), &pkg));
         }
     }
-    let root = parse(&String::from_utf8_lossy(doc_bytes))?;
+    let root = parse(&crate::io::xml::decode(doc_bytes))?;
     let rels = pkg.rels(&main);
     let mut rd = Rd::new(&pkg);
     rd.load_theme(&rels);

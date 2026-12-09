@@ -140,8 +140,8 @@ fn read_group(chars: &[char], i: &mut usize) -> String {
     }
 }
 
-fn script(s: &str, f: fn(char) -> Option<char>, fallback: &str) -> String {
-    let inner = display_text(s);
+fn script(s: &str, f: fn(char) -> Option<char>, fallback: &str, depth: usize) -> String {
+    let inner = render(s, depth + 1);
     let mapped: Option<String> = inner.chars().map(f).collect();
     match mapped {
         Some(m) => m,
@@ -151,6 +151,16 @@ fn script(s: &str, f: fn(char) -> Option<char>, fallback: &str) -> String {
 
 /// Convert LaTeX-ish source into a readable Unicode rendering.
 pub fn display_text(src: &str) -> String {
+    render(src, 0)
+}
+
+/// Groups nested deeper than this are shown as written (no unbounded recursion).
+const MAX_DEPTH: usize = 32;
+
+fn render(src: &str, depth: usize) -> String {
+    if depth > MAX_DEPTH {
+        return src.to_string();
+    }
     let chars: Vec<char> = src.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -168,13 +178,13 @@ pub fn display_text(src: &str) -> String {
                     "frac" => {
                         let a = read_group(&chars, &mut i);
                         let b = read_group(&chars, &mut i);
-                        let a = display_text(&a);
-                        let b = display_text(&b);
+                        let a = render(&a, depth + 1);
+                        let b = render(&b, depth + 1);
                         let wrap = |s: String| if s.chars().count() > 1 { format!("({s})") } else { s };
                         out.push_str(&format!("{}\u{2044}{}", wrap(a), wrap(b)));
                     }
                     "sqrt" => {
-                        let a = display_text(&read_group(&chars, &mut i));
+                        let a = render(&read_group(&chars, &mut i), depth + 1);
                         if a.chars().count() > 1 {
                             out.push_str(&format!("\u{221A}({a})"));
                         } else {
@@ -204,12 +214,12 @@ pub fn display_text(src: &str) -> String {
             '^' => {
                 i += 1;
                 let g = read_group(&chars, &mut i);
-                out.push_str(&script(&g, sup, "^"));
+                out.push_str(&script(&g, sup, "^", depth));
             }
             '_' => {
                 i += 1;
                 let g = read_group(&chars, &mut i);
-                out.push_str(&script(&g, sub, "_"));
+                out.push_str(&script(&g, sub, "_", depth));
             }
             '{' | '}' => i += 1,
             _ => {
@@ -229,5 +239,12 @@ mod tests {
         assert_eq!(display_text("x^2 + y^{2}"), "x\u{00B2} + y\u{00B2}");
         assert_eq!(display_text("\\frac{a}{b}"), "a\u{2044}b");
         assert_eq!(display_text("\\alpha \\le \\pi"), "\u{03B1}\u{2264}\u{03C0}");
+    }
+    #[test]
+    fn deep_nesting_terminates() {
+        let src = "\\sqrt{".repeat(100_000);
+        let _ = display_text(&src);
+        let src = "x^{".repeat(100_000);
+        let _ = display_text(&src);
     }
 }
