@@ -64,10 +64,22 @@ pub fn save(doc: &Document, p: &Path, fmt: Fmt, measure: &mut MeasureCache, ctx:
         Fmt::Txt => txt_write(doc).into_bytes(),
         Fmt::Pdf => pdf::write(doc, measure, ctx)?,
     };
-    // atomic write
+    write_atomic(p, &bytes)
+}
+
+/// Write via a temporary sibling file + rename so a failed write never truncates the
+/// existing file. Falls back to writing in place when the directory doesn't allow
+/// creating new files (but the target itself is writable).
+fn write_atomic(p: &Path, bytes: &[u8]) -> Res<()> {
     let tmp = p.with_extension(format!("{}.part", p.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default()));
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, p).map_err(|e| e.to_string())
+    match std::fs::write(&tmp, bytes) {
+        Ok(()) => std::fs::rename(&tmp, p).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && p.exists() => std::fs::write(p, bytes).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Save without a UI context (every format except PDF). Used by the CLI test hooks.
@@ -85,7 +97,7 @@ pub fn save_headless(doc: &Document, p: &Path) -> Res<()> {
 pub fn txt_read(s: &str) -> Document {
     let mut doc = Document::new();
     let s = s.strip_prefix('\u{feff}').unwrap_or(s);
-    doc.tabs[0].blocks = s.replace("\r\n", "\n").split('\n').map(|l| Block::Para(Paragraph::with_text(StyleId::Normal, &l.replace('\t', "\t")))).collect();
+    doc.tabs[0].blocks = s.replace("\r\n", "\n").split('\n').map(|l| Block::Para(Paragraph::with_text(StyleId::Normal, l))).collect();
     doc
 }
 
@@ -97,7 +109,26 @@ pub fn txt_write(doc: &Document) -> String {
         }
         let mut labels = std::collections::HashMap::new();
         crate::layout::compute_labels(doc, &t.blocks, &mut labels);
-        txt_blocks(doc, &t.blocks, &labels, &mut out);
+        for fnb in t.footnotes.values() {
+            crate::layout::compute_labels(doc, fnb, &mut labels);
+        }
+        let nums = crate::layout::footnote_numbers(&t.blocks);
+        let tx = Txt { doc, labels: &labels, fn_nums: &nums };
+        txt_blocks(&tx, &t.blocks, &t.blocks, &mut out);
+        // footnote bodies, in reference order
+        let mut fns: Vec<(u32, &Vec<Block>)> = t.footnotes.iter().filter_map(|(id, b)| nums.get(id).map(|n| (*n, b))).collect();
+        fns.sort_by_key(|(n, _)| *n);
+        if !fns.is_empty() {
+            out.push_str("\n----\n");
+            for (n, b) in fns {
+                let mut body = String::new();
+                txt_blocks(&tx, b, b, &mut body);
+                out.push_str(&format!("[{n}] {}", body.trim_start()));
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        }
     }
     if out.ends_with('\n') {
         out.pop();
@@ -105,7 +136,15 @@ pub fn txt_write(doc: &Document) -> String {
     out
 }
 
-fn txt_blocks(doc: &Document, blocks: &[Block], labels: &std::collections::HashMap<u64, String>, out: &mut String) {
+struct Txt<'a> {
+    doc: &'a Document,
+    labels: &'a std::collections::HashMap<u64, String>,
+    fn_nums: &'a std::collections::HashMap<u32, u32>,
+}
+
+/// `root` is the tab's top-level block list (used to build a table of contents).
+fn txt_blocks(tx: &Txt, blocks: &[Block], root: &[Block], out: &mut String) {
+    let (doc, labels) = (tx.doc, tx.labels);
     for b in blocks {
         match b {
             Block::Para(p) => {
@@ -123,21 +162,38 @@ fn txt_blocks(doc: &Document, blocks: &[Block], labels: &std::collections::HashM
                         }
                     }
                 }
-                out.push_str(&para_text(doc, p));
+                out.push_str(&para_text_num(doc, p, Some(tx.fn_nums)));
                 out.push('\n');
             }
             Block::Table(t) => {
                 for r in &t.rows {
-                    let cells: Vec<String> = r.cells.iter().filter(|c| !c.covered).map(|c| c.plain_text().replace('\n', " ")).collect();
+                    let cells: Vec<String> = r
+                        .cells
+                        .iter()
+                        .filter(|c| !c.covered)
+                        .map(|c| {
+                            let mut s = String::new();
+                            txt_blocks(tx, &c.blocks, root, &mut s);
+                            s.trim_end_matches('\n').replace('\n', " ")
+                        })
+                        .collect();
                     out.push_str(&cells.join("\t"));
                     out.push('\n');
                 }
             }
-            Block::Toc(_) => {
-                for p in all_paras(blocks).iter().filter_map(|pi| para_in(blocks, *pi)) {
-                    if let Some(l) = p.style.heading_level() {
-                        out.push_str(&"  ".repeat(l as usize - 1));
-                        out.push_str(&p.plain_text());
+            Block::Toc(toc) => {
+                // Same entries as the on-page TOC: top-level headings, never the Title.
+                for p in root.iter().filter_map(|b| b.as_para()) {
+                    if p.style == StyleId::Title {
+                        continue;
+                    }
+                    if let Some(l) = p.style.outline_level().filter(|l| *l <= toc.levels.max(1)) {
+                        let t = p.plain_text();
+                        if t.trim().is_empty() {
+                            continue;
+                        }
+                        out.push_str(&"  ".repeat((l as usize).saturating_sub(1)));
+                        out.push_str(&t);
                         out.push('\n');
                     }
                 }
@@ -149,6 +205,11 @@ fn txt_blocks(doc: &Document, blocks: &[Block], labels: &std::collections::HashM
 
 /// Paragraph text with inline objects expanded (no deleted suggestions).
 pub fn para_text(doc: &Document, p: &Paragraph) -> String {
+    para_text_num(doc, p, None)
+}
+
+/// Like [`para_text`], printing footnote references with their display numbers.
+fn para_text_num(doc: &Document, p: &Paragraph, fn_nums: Option<&std::collections::HashMap<u32, u32>>) -> String {
     let mut s = String::new();
     for r in &p.runs {
         if matches!(&r.rev, Some(rv) if rv.kind == RevKind::Delete) {
@@ -157,7 +218,10 @@ pub fn para_text(doc: &Document, p: &Paragraph) -> String {
         match r.inline.as_deref() {
             None => s.push_str(&r.text),
             Some(Inline::Equation(src)) => s.push_str(&crate::equation::display_text(src)),
-            Some(Inline::FootnoteRef(n)) => s.push_str(&format!("[{n}]")),
+            Some(Inline::FootnoteRef(n)) => {
+                let n = fn_nums.and_then(|m| m.get(n)).copied().unwrap_or(*n);
+                s.push_str(&format!("[{n}]"))
+            }
             Some(Inline::Image(i)) => {
                 if !i.alt_text.is_empty() {
                     s.push_str(&format!("[{}]", i.alt_text));

@@ -301,15 +301,16 @@ pub fn checkbox(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
         *value = !*value;
     }
     let b = Rect::from_center_size(pos2(rect.left() + 11.0, rect.center().y), vec2(16.0, 16.0));
+    // hover halo first, so the box is drawn over it
+    if resp.hovered() {
+        ui.painter().circle_filled(b.center(), 16.0, HOVER);
+    }
     let p = ui.painter();
     if *value {
         p.rect_filled(b, 2.0, ACCENT);
         paint_icon(ui, b.center(), "check", 16.0, Color32::WHITE);
     } else {
         p.rect_stroke(b, 2.0, Stroke::new(2.0, TEXT2), StrokeKind::Inside);
-    }
-    if resp.hovered() {
-        ui.painter().circle_filled(b.center(), 16.0, HOVER);
     }
     ui.painter().galley(pos2(rect.left() + 28.0, rect.center().y - galley.size().y / 2.0), galley, TEXT);
     resp

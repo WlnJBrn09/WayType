@@ -6,12 +6,16 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
 use crate::actions::Fmt;
 
-/// What to do after a save that needed a file name.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// What to do once the current document is saved (or its changes were discarded).
+#[derive(Clone, Debug)]
 pub enum AfterSave {
     Nothing,
     Home,
     Quit,
+    /// Replace the current document with a file.
+    Open(PathBuf),
+    /// Replace the current document with a new one.
+    NewDoc(Box<crate::model::Document>),
 }
 
 pub enum Purpose {
@@ -57,11 +61,28 @@ impl Pending {
     }
 }
 
-/// Give a chosen save path the expected extension when the user typed none.
+/// Give a chosen save path the expected extension unless it already has it
+/// ("notes.txt" saved as Word becomes "notes.txt.docx", never a mislabelled file).
 pub fn with_ext(p: PathBuf, ext: &str) -> PathBuf {
-    if p.extension().is_none() {
-        p.with_extension(ext)
-    } else {
-        p
+    let has = p.extension().map(|e| e.to_string_lossy().eq_ignore_ascii_case(ext)).unwrap_or(false);
+    if has {
+        return p;
+    }
+    let mut s = p.into_os_string();
+    s.push(".");
+    s.push(ext);
+    PathBuf::from(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ext() {
+        assert_eq!(with_ext("a/notes".into(), "docx"), PathBuf::from("a/notes.docx"));
+        assert_eq!(with_ext("a/notes.DOCX".into(), "docx"), PathBuf::from("a/notes.DOCX"));
+        assert_eq!(with_ext("a/draft.v2".into(), "docx"), PathBuf::from("a/draft.v2.docx"));
+        assert_eq!(with_ext("a/notes.txt".into(), "docx"), PathBuf::from("a/notes.txt.docx"));
     }
 }

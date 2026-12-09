@@ -101,6 +101,39 @@ impl DocTab {
             Story::Footnote(id) => self.footnotes.get_mut(&id),
         }
     }
+    /// Every story of this tab that has content: body, headers/footers of each
+    /// section, then footnotes.
+    pub fn stories(&self) -> Vec<Story> {
+        let mut v = vec![Story::Body];
+        for (si, (_, sec)) in self.sections().into_iter().enumerate() {
+            for kind in [HfKind::Default, HfKind::First] {
+                if sec.hf(true, kind).is_some() {
+                    v.push(Story::Header { section: si as u16, kind });
+                }
+                if sec.hf(false, kind).is_some() {
+                    v.push(Story::Footer { section: si as u16, kind });
+                }
+            }
+        }
+        v.extend(self.footnotes.keys().map(|id| Story::Footnote(*id)));
+        v
+    }
+    /// Visit the block list of every story (body, headers/footers, footnotes).
+    pub fn for_each_story(&self, f: &mut dyn FnMut(&[Block])) {
+        for s in self.stories() {
+            if let Some(b) = self.story_blocks(s) {
+                f(b);
+            }
+        }
+    }
+    /// Visit the block list of every story mutably.
+    pub fn for_each_story_mut(&mut self, f: &mut dyn FnMut(&mut Vec<Block>)) {
+        for s in self.stories() {
+            if let Some(b) = self.story_blocks_mut(s) {
+                f(b);
+            }
+        }
+    }
     pub fn para(&self, s: Story, p: PIdx) -> Option<&Paragraph> {
         para_in(self.story_blocks(s)?, p)
     }

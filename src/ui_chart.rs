@@ -68,17 +68,20 @@ fn grid(ui: &mut Ui, spec: &mut ChartSpec) -> bool {
             for ri in 0..spec.categories.len() {
                 let resp = ui.add_sized(vec2(cw, 26.0), egui::TextEdit::singleline(&mut spec.categories[ri]).font(ui_font(12.0)));
                 changed |= resp.changed();
-                for s in spec.series.iter_mut() {
+                for (si, s) in spec.series.iter_mut().enumerate() {
                     while s.values.len() <= ri {
                         s.values.push(0.0);
                     }
-                    let id = Id::unique(("cell_txt", ri, s.name.clone()));
+                    // keyed by position: renaming the series must not drop a half-typed value
+                    let id = Id::unique(("cell_txt", ri, si));
                     let mut txt = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| crate::chart::fmt_value(s.values[ri]).replace(',', ""));
                     let resp = ui.add_sized(vec2(cw, 26.0), egui::TextEdit::singleline(&mut txt).font(ui_font(12.0)).align(egui::Align2::RIGHT_CENTER));
                     if resp.changed() {
                         if let Ok(v) = txt.trim().replace(',', "").parse::<f64>() {
-                            s.values[ri] = v;
-                            changed = true;
+                            if v.is_finite() && v.abs() <= crate::chart::MAX_VALUE {
+                                s.values[ri] = v;
+                                changed = true;
+                            }
                         }
                     }
                     if resp.has_focus() {

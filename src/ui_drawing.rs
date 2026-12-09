@@ -35,6 +35,8 @@ pub struct DrawState {
     pub undo: Vec<DrawingSpec>,
     pub redo: Vec<DrawingSpec>,
     pub editing_text: Option<usize>,
+    /// the text being edited has an undo snapshot already
+    text_snapped: bool,
     pub rev: u64,
     pub menu: Option<u8>,
 }
@@ -50,6 +52,7 @@ impl DrawState {
             undo: vec![],
             redo: vec![],
             editing_text: None,
+            text_snapped: false,
             rev: 1,
             menu: None,
         }
@@ -496,7 +499,9 @@ fn canvas(app: &mut App, ui: &mut Ui, ctx: &egui::Context, ds: &mut DrawState, a
                     }
                 }
                 if s.kind == ShapeKind::Text {
+                    // the snapshot taken when the box was made covers its first text
                     ds.editing_text = Some(i);
+                    ds.text_snapped = true;
                 }
             }
             ds.tool = Tool::Select;
@@ -508,6 +513,7 @@ fn canvas(app: &mut App, ui: &mut Ui, ctx: &egui::Context, ds: &mut DrawState, a
         if let Some(i) = ds.selected {
             if !matches!(ds.spec.shapes[i].kind, ShapeKind::Line | ShapeKind::Arrow | ShapeKind::Scribble) {
                 ds.editing_text = Some(i);
+                ds.text_snapped = false;
                 ds.bump();
             }
         }
@@ -532,7 +538,15 @@ fn canvas(app: &mut App, ui: &mut Ui, ctx: &egui::Context, ds: &mut DrawState, a
         let te = ui.put(r, egui::TextEdit::multiline(&mut text).font(font).text_color(to_c32(s.text_color)).align(egui::Align2::CENTER_CENTER).frame(egui::Frame::NONE).id(Id::unique(("draw_text", i))));
         te.request_focus();
         if text != s.text {
+            // one undo step per text edit (a new text box's snapshot covers its first text)
+            if !ds.text_snapped {
+                ds.snapshot();
+                ds.text_snapped = true;
+            }
             ds.spec.shapes[i].text = text;
+        }
+        if te.lost_focus() {
+            ds.text_snapped = false;
         }
         if te.lost_focus() {
             ds.editing_text = None;

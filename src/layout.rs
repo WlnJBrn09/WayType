@@ -172,11 +172,17 @@ pub struct DocLayout {
     /// Block index -> (page, y) for TOC/section marks.
     pub block_pos: HashMap<usize, (usize, f32)>,
     pub has_toc: bool,
+    /// Line indices per page, in line order (built when layout finishes).
+    pub page_lines: Vec<Vec<usize>>,
 }
 
 impl DocLayout {
     pub fn lines_on_page(&self, page: usize) -> impl Iterator<Item = (usize, &LineBox)> {
-        self.lines.iter().enumerate().filter(move |(_, l)| l.page == page)
+        let indexed = !self.page_lines.is_empty();
+        let fast = self.page_lines.get(page).into_iter().flatten().map(move |&i| (i, &self.lines[i]));
+        // a layout built by hand (no index): scan
+        let slow = (!indexed).then(|| self.lines.iter().enumerate().filter(move |(_, l)| l.page == page)).into_iter().flatten();
+        fast.chain(slow)
     }
     /// Find the line holding a position; prefers `page_hint` for repeated stories.
     pub fn line_of(&self, pos: &Pos, page_hint: Option<usize>) -> Option<usize> {
@@ -708,7 +714,11 @@ pub fn compute_labels(doc: &Document, blocks: &[Block], out: &mut HashMap<u64, S
             let kind = def.map(|d| d.kind).unwrap_or(ListKind::Bullet);
             let preset = def.map(|d| d.preset).unwrap_or(0);
             let lvl = (li.level as usize).min(8);
-            let c = counters.entry(li.list).or_insert([0; 9]);
+            let c = counters.entry(li.list).or_insert_with(|| {
+                let mut c = [0; 9];
+                c[0] = def.and_then(|d| d.start).unwrap_or(1).saturating_sub(1);
+                c
+            });
             c[lvl] += 1;
             for d in c.iter_mut().skip(lvl + 1) {
                 *d = 0;
@@ -1027,6 +1037,28 @@ impl Ctx<'_> {
             out.lines.push(line);
             first = false;
         }
+        // floating images (cells, headers, footers, footnotes): placed relative to the
+        // paragraph like in the body, without text wrapping around them
+        let mut off = 0;
+        for r in &p.runs {
+            if let Some(Inline::Image(img)) = r.inline.as_deref() {
+                if img.wrap != Wrap::Inline {
+                    out.images.push(PlacedImage {
+                        page: 0,
+                        x: img.offset.0,
+                        y: rp.space_before + img.offset.1,
+                        w: img.width,
+                        h: img.height,
+                        obj: img.clone(),
+                        story,
+                        pidx,
+                        off,
+                        behind: img.wrap == Wrap::Behind,
+                    });
+                }
+            }
+            off += r.len();
+        }
         y += rp.space_after;
         if let Some(bg) = rp.shading {
             out.decos.insert(0, Deco::Fill { page: 0, x: rp.indent_left, y: rp.space_before, w: width - rp.indent_left - rp.indent_right, h: y - rp.space_before - rp.space_after, color: bg });
@@ -1053,8 +1085,9 @@ impl Ctx<'_> {
                     let mut tp = Placed::new();
                     let mut rows = Vec::new();
                     let col_x = table_col_x(t, 0.0, width);
+                    let floors = self.span_floors(t, story, i, width);
                     for r in 0..t.rows.len() {
-                        let (mut rl, rh) = self.table_row(t, r, story, i, width);
+                        let (mut rl, rh) = self.table_row(t, r, story, i, width, floors[r]);
                         rl.shift(0.0, ty, 0);
                         rows.push((r, ty, rh));
                         tp.append(rl);
@@ -1073,12 +1106,14 @@ impl Ctx<'_> {
     }
 
     /// Lay out one table row. Returns (placed relative to row top, row height).
-    fn table_row(&mut self, t: &Table, r: usize, story: Story, block: usize, avail: f32) -> (Placed, f32) {
+    /// `min_h`: extra floor for the row height (rows under a tall vertically merged cell).
+    fn table_row(&mut self, t: &Table, r: usize, story: Story, block: usize, avail: f32, min_h: f32) -> (Placed, f32) {
         let col_x = table_col_x(t, 0.0, avail);
         let pad = t.cell_padding;
         let row = &t.rows[r];
+        let origin = cell_origins(t);
         let mut cells = Vec::new();
-        let mut h = row.min_height.max(0.0);
+        let mut h = row.min_height.max(0.0).max(min_h);
         for (c, cell) in row.cells.iter().enumerate() {
             if cell.covered {
                 continue;
@@ -1090,46 +1125,120 @@ impl Ctx<'_> {
             let bl = block;
             let mut pl = self.blocks_free(&cell.blocks, story, move |bi| PIdx::in_cell(bl, r, c, bi), w);
             let ch = pl.height + 2.0 * pad;
+            // a cell spanning rows gets its height from all of them (see `span_floors`)
             if cell.row_span <= 1 {
                 h = h.max(ch);
             }
             pl.shift(x0 + pad, pad, 0);
-            cells.push((c, x0, x1, ch, pl, cell.bg, cell.v_align));
+            cells.push((c, x0, x1, ch, pl, cell.bg, cell.v_align, cell.row_span > 1));
         }
         let mut out = Placed::new();
-        for (_c, x0, x1, ch, mut pl, bg, va) in cells {
+        // cells covered by a merge that started in an earlier row continue its background
+        for c in 0..row.cells.len() {
+            if let Some((or, oc)) = origin.get(r).and_then(|v| v.get(c)).copied().flatten() {
+                if or < r {
+                    if let Some(bg) = t.rows[or].cells[oc].bg {
+                        let (x0, x1) = (col_x[c.min(col_x.len() - 1)], col_x[(c + 1).min(col_x.len() - 1)]);
+                        out.decos.push(Deco::Fill { page: 0, x: x0, y: 0.0, w: x1 - x0, h, color: bg });
+                    }
+                }
+            }
+        }
+        for (_c, x0, x1, ch, mut pl, bg, va, multi_row) in cells {
             if let Some(bg) = bg {
                 out.decos.push(Deco::Fill { page: 0, x: x0, y: 0.0, w: x1 - x0, h, color: bg });
             }
-            let dy = match va {
-                VAlign::Top => 0.0,
-                VAlign::Middle => (h - ch) / 2.0,
-                VAlign::Bottom => h - ch,
+            let dy = if multi_row {
+                0.0
+            } else {
+                match va {
+                    VAlign::Top => 0.0,
+                    VAlign::Middle => (h - ch) / 2.0,
+                    VAlign::Bottom => h - ch,
+                }
             };
             pl.shift(0.0, dy.max(0.0), 0);
             out.append(pl);
         }
-        // borders
+        // borders: no line through a merged area
         if t.border_width > 0.0 {
             let bw = t.border_width;
             let bc = t.border_color;
-            let left = col_x[0];
             let right = *col_x.last().unwrap();
-            out.decos.push(Deco::Line { page: 0, x0: left, y0: 0.0, x1: right, y1: 0.0, width: bw, color: bc, dashed: false });
-            out.decos.push(Deco::Line { page: 0, x0: left, y0: h, x1: right, y1: h, width: bw, color: bc, dashed: false });
-            let mut c = 0;
-            while c < row.cells.len() {
-                let x = col_x[c.min(col_x.len() - 1)];
-                if !row.cells[c].covered || c == 0 {
-                    out.decos.push(Deco::Line { page: 0, x0: x, y0: 0.0, x1: x, y1: h, width: bw, color: bc, dashed: false });
+            let covered_from_above = |rr: usize, c: usize| origin.get(rr).and_then(|v| v.get(c)).copied().flatten().map(|(or, _)| or < rr).unwrap_or(false);
+            let ncells = row.cells.len();
+            for c in 0..ncells {
+                let (x0, x1) = (col_x[c.min(col_x.len() - 1)], col_x[(c + 1).min(col_x.len() - 1)]);
+                if !covered_from_above(r, c) {
+                    out.decos.push(Deco::Line { page: 0, x0, y0: 0.0, x1, y1: 0.0, width: bw, color: bc, dashed: false });
                 }
-                c += 1;
+                if !(r + 1 < t.rows.len() && covered_from_above(r + 1, c)) {
+                    out.decos.push(Deco::Line { page: 0, x0, y0: h, x1, y1: h, width: bw, color: bc, dashed: false });
+                }
+                // left edge of a cell: not inside a horizontal merge
+                let inner = origin.get(r).and_then(|v| v.get(c)).copied().flatten().map(|(_, oc)| oc < c).unwrap_or(false);
+                if !inner || c == 0 {
+                    out.decos.push(Deco::Line { page: 0, x0, y0: 0.0, x1: x0, y1: h, width: bw, color: bc, dashed: false });
+                }
             }
             out.decos.push(Deco::Line { page: 0, x0: right, y0: 0.0, x1: right, y1: h, width: bw, color: bc, dashed: false });
         }
         out.height = h;
         (out, h)
     }
+
+    /// Height floors per row so that each vertically merged cell fits in the rows it
+    /// spans (the missing height goes to the last of them). Empty without such cells.
+    fn span_floors(&mut self, t: &Table, story: Story, block: usize, avail: f32) -> Vec<f32> {
+        let spans: Vec<(usize, usize, usize)> = t
+            .rows
+            .iter()
+            .enumerate()
+            .flat_map(|(r, row)| row.cells.iter().enumerate().filter(|(_, c)| !c.covered && c.row_span > 1).map(move |(c, cell)| (r, c, cell.row_span as usize)))
+            .collect();
+        let mut floors = vec![0.0f32; t.rows.len()];
+        if spans.is_empty() {
+            return floors;
+        }
+        let natural: Vec<f32> = (0..t.rows.len()).map(|r| self.table_row(t, r, story, block, avail, 0.0).1).collect();
+        let col_x = table_col_x(t, 0.0, avail);
+        let pad = t.cell_padding;
+        let mut heights = natural.clone();
+        for (r, c, rs) in spans {
+            let rs = rs.min(t.rows.len() - r);
+            let cell = &t.rows[r].cells[c];
+            let span = (cell.col_span.max(1) as usize).min(t.ncols() - c.min(t.ncols() - 1));
+            let w = (col_x[(c + span).min(col_x.len() - 1)] - col_x[c.min(col_x.len() - 1)] - 2.0 * pad).max(4.0);
+            let ch = self.blocks_free(&cell.blocks, story, move |bi| PIdx::in_cell(block, r, c, bi), w).height + 2.0 * pad;
+            let have: f32 = heights[r..r + rs].iter().sum();
+            if ch > have {
+                let last = r + rs - 1;
+                heights[last] += ch - have;
+                floors[last] = heights[last];
+            }
+        }
+        floors
+    }
+}
+
+/// For every cell, the (row, col) of the merged area covering it, if any.
+fn cell_origins(t: &Table) -> Vec<Vec<Option<(usize, usize)>>> {
+    let mut v: Vec<Vec<Option<(usize, usize)>>> = t.rows.iter().map(|r| vec![None; r.cells.len()]).collect();
+    for (r, row) in t.rows.iter().enumerate() {
+        for (c, cell) in row.cells.iter().enumerate() {
+            if cell.covered || (cell.row_span <= 1 && cell.col_span <= 1) {
+                continue;
+            }
+            for rr in r..(r + cell.row_span.max(1) as usize).min(t.rows.len()) {
+                for cc in c..(c + cell.col_span.max(1) as usize).min(v[rr].len()) {
+                    if (rr, cc) != (r, c) {
+                        v[rr][cc] = Some((r, c));
+                    }
+                }
+            }
+        }
+    }
+    v
 }
 
 pub fn table_col_x(t: &Table, left: f32, avail: f32) -> Vec<f32> {
@@ -1174,6 +1283,25 @@ struct Flow {
     pageless: bool,
 }
 
+/// Display numbers for footnote references, in body order (id -> 1-based number).
+pub fn footnote_numbers(blocks: &[Block]) -> HashMap<u32, u32> {
+    let mut fn_numbers = HashMap::new();
+    let mut n = 0;
+    crate::model::ops::for_each_para(blocks, &mut |p| {
+        for r in &p.runs {
+            if let Some(i) = &r.inline {
+                if let Inline::FootnoteRef(id) = **i {
+                    if !fn_numbers.contains_key(&id) {
+                        n += 1;
+                        fn_numbers.insert(id, n);
+                    }
+                }
+            }
+        }
+    });
+    fn_numbers
+}
+
 pub fn layout_tab(doc: &Document, tab_idx: usize, m: &mut dyn Measure, opts: &LayoutOpts) -> DocLayout {
     let tab = &doc.tabs[tab_idx.min(doc.tabs.len() - 1)];
     let mut labels = HashMap::new();
@@ -1181,19 +1309,13 @@ pub fn layout_tab(doc: &Document, tab_idx: usize, m: &mut dyn Measure, opts: &La
     for fnb in tab.footnotes.values() {
         compute_labels(doc, fnb, &mut labels);
     }
-    // footnote numbering in body order
-    let mut fn_numbers = HashMap::new();
-    let mut n = 0;
-    crate::model::ops::for_each_para(&tab.blocks, &mut |p| {
-        for r in &p.runs {
-            if let Some(i) = &r.inline {
-                if let Inline::FootnoteRef(id) = **i {
-                    n += 1;
-                    fn_numbers.insert(id, n);
-                }
-            }
+    for (_, s) in tab.sections() {
+        for hf in [&s.header, &s.header_first, &s.footer, &s.footer_first].into_iter().flatten() {
+            compute_labels(doc, &hf.blocks, &mut labels);
         }
-    });
+    }
+    // footnote numbering in body order
+    let fn_numbers = footnote_numbers(&tab.blocks);
     // headings for TOC
     let mut headings = Vec::new();
     for (bi, b) in tab.blocks.iter().enumerate() {
@@ -1249,7 +1371,12 @@ pub fn layout_tab(doc: &Document, tab_idx: usize, m: &mut dyn Measure, opts: &La
     let mut sec_idx = 0;
     for (bi, b) in tab.blocks.iter().enumerate() {
         match b {
-            Block::Para(p) => place_para(&mut ctx, &mut flow, &sections, opts, p, Story::Body, PIdx::top(bi)),
+            Block::Para(p) => {
+                if !opts.pageless {
+                    keep_break(&mut ctx, &mut flow, &sections, opts, p, tab.blocks.get(bi + 1));
+                }
+                place_para(&mut ctx, &mut flow, &sections, opts, p, Story::Body, PIdx::top(bi))
+            }
             Block::Table(t) => place_table(&mut ctx, &mut flow, &sections, opts, t, bi),
             Block::Toc(toc) => place_toc(&mut ctx, &mut flow, &sections, opts, toc, bi),
             Block::SectionBreak(sb) => {
@@ -1287,8 +1414,8 @@ pub fn layout_tab(doc: &Document, tab_idx: usize, m: &mut dyn Measure, opts: &La
     }
     finish_page(&mut ctx, &mut flow);
     // headers / footers with real page numbers
-    let count = flow.out.pages.len() as u32;
-    ctx.page_count = flow.out.pages.iter().map(|p| p.number).max().unwrap_or(count);
+    // NUMPAGES is the number of pages, whatever number the first one shows
+    ctx.page_count = flow.out.pages.len() as u32;
     if !opts.pageless {
         for pi in 0..flow.out.pages.len() {
             let pg = flow.out.pages[pi].clone();
@@ -1313,6 +1440,13 @@ pub fn layout_tab(doc: &Document, tab_idx: usize, m: &mut dyn Measure, opts: &La
         }
     }
     flow.out.heading_pages = ctx.heading_pages.clone();
+    let mut page_lines = vec![Vec::new(); flow.out.pages.len()];
+    for (i, l) in flow.out.lines.iter().enumerate() {
+        if let Some(v) = page_lines.get_mut(l.page) {
+            v.push(i);
+        }
+    }
+    flow.out.page_lines = page_lines;
     flow.out
 }
 
@@ -1368,6 +1502,16 @@ fn new_page(flow: &mut Flow, sections: &[Section], opts: &LayoutOpts, section_st
         top = 48.0;
         bottom = h;
     }
+    // margins larger than the page still leave a (small) content area
+    let min_content = 36.0f32.min(h);
+    top = top.clamp(0.0, h - min_content);
+    bottom = bottom.clamp(top + min_content, h);
+    let (left, right) = if right - left < 36.0 {
+        let l = left.clamp(0.0, (w - 36.0).max(0.0));
+        (l, (l + 36.0).min(w))
+    } else {
+        (left, right)
+    };
     flow.out.pages.push(PageBox {
         w,
         h,
@@ -1414,7 +1558,7 @@ fn finish_page(ctx: &mut Ctx, flow: &mut Flow) {
                 let font = f.as_ref().map(|f| f.font).unwrap_or(FontKey { fam: 0, bold: false, italic: false });
                 let s = num.to_string();
                 let w = ctx.m.measure(&s, font).width() * size / REF;
-                first.label = Some(Frag {
+                let numf = Frag {
                     x: pg.left + 12.0 - w - 2.0,
                     w,
                     start: 0,
@@ -1434,7 +1578,13 @@ fn finish_page(ctx: &mut Ctx, flow: &mut Flow) {
                     link: None,
                     comments: vec![],
                     rev: None,
-                });
+                };
+                // keep a list label the footnote's first paragraph may have
+                if first.label.is_some() {
+                    first.frags.insert(0, numf);
+                } else {
+                    first.label = Some(numf);
+                }
             }
             y += pl.height;
             for l in pl.lines {
@@ -1475,6 +1625,76 @@ fn avail_at(flow: &Flow, y: f32, h: f32, left: f32, right: f32) -> (f32, f32, Op
     (x0, x1, None)
 }
 
+/// Start a new page before `p` when "keep lines together" or "keep with next" can't be
+/// honoured on what is left of this page but could be on a fresh one.
+fn keep_break(ctx: &mut Ctx, flow: &mut Flow, sections: &[Section], opts: &LayoutOpts, p: &Paragraph, next: Option<&Block>) {
+    let rp = ctx.doc.resolve_para(p);
+    if !(rp.keep_together || rp.keep_with_next) || rp.page_break_before {
+        return;
+    }
+    let pg = flow.out.pages[flow.page].clone();
+    if (flow.y - pg.content_top).abs() < 0.5 {
+        return;
+    }
+    let width = pg.right - pg.left;
+    let pl = ctx.para_free(p, Story::Body, PIdx::top(0), width);
+    let mut need = if rp.keep_together || rp.keep_with_next { pl.height } else { 0.0 };
+    if rp.keep_with_next {
+        need += match next {
+            Some(Block::Para(q)) => {
+                let qp = ctx.doc.resolve_para(q);
+                qp.space_before + ctx.para_free(q, Story::Body, PIdx::top(0), width).lines.first().map(|l| l.h).unwrap_or(0.0)
+            }
+            Some(Block::Table(t)) if !t.rows.is_empty() => ctx.table_row(t, 0, Story::Body, 0, width, 0.0).1,
+            _ => 0.0,
+        };
+    }
+    let avail = pg.content_bottom - flow.fn_h - flow.y;
+    let full = pg.content_bottom - pg.content_top;
+    if need > avail + 0.01 && need <= full {
+        finish_page(ctx, flow);
+        new_page(flow, sections, opts, false);
+    }
+}
+
+/// Paragraph border lines for the part of a paragraph on one page.
+#[allow(clippy::too_many_arguments)]
+fn para_border(flow: &mut Flow, rp: &ResolvedPara, page: usize, y0: f32, y1: f32, top: bool, bottom: bool) {
+    let Some(b) = &rp.border else { return };
+    let pg = &flow.out.pages[page];
+    let (x0, x1) = (pg.left + rp.indent_left - b.padding, pg.right - rp.indent_right + b.padding);
+    let mut ln = |a: (f32, f32), c: (f32, f32)| flow.out.decos.push(Deco::Line { page, x0: a.0, y0: a.1, x1: c.0, y1: c.1, width: b.width, color: b.color, dashed: false });
+    if b.top && top {
+        ln((x0, y0), (x1, y0));
+    }
+    if b.bottom && bottom {
+        ln((x0, y1), (x1, y1));
+    }
+    if b.left {
+        ln((x0, y0), (x0, y1));
+    }
+    if b.right {
+        ln((x1, y0), (x1, y1));
+    }
+}
+
+/// Move the floating images (and their text exclusions) a paragraph placed from index
+/// `img0`/`excl0` on to the current page, when its first line didn't fit where they were.
+fn move_floats(flow: &mut Flow, img0: usize, excl0: usize, anchor_top: &mut f32) {
+    let dy = flow.y - *anchor_top;
+    let page = flow.page;
+    for im in &mut flow.out.images[img0..] {
+        im.page = page;
+        im.y = (im.y + dy).max(0.0);
+    }
+    for e in &mut flow.excl[excl0..] {
+        e.page = page;
+        e.y0 += dy;
+        e.y1 += dy;
+    }
+    *anchor_top = flow.y;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn place_para(ctx: &mut Ctx, flow: &mut Flow, sections: &[Section], opts: &LayoutOpts, p: &Paragraph, story: Story, pidx: PIdx) {
     let rp = ctx.doc.resolve_para(p);
@@ -1485,8 +1705,13 @@ fn place_para(ctx: &mut Ctx, flow: &mut Flow, sections: &[Section], opts: &Layou
     let (toks, styles) = ctx.tokenize(p);
     let mark = ctx.mark_metrics(p);
     let label = ctx.labels.get(&p.id).cloned();
+    // text exclusions of earlier pages are done with
+    let cur_page = flow.page;
+    flow.excl.retain(|e| e.page >= cur_page);
     // floating images anchored here
     let para_top = flow.y + rp.space_before;
+    let (img0, excl0) = (flow.out.images.len(), flow.excl.len());
+    let mut anchor_top = para_top;
     {
         let pg = flow.out.pages[flow.page].clone();
         let mut off = 0;
@@ -1527,8 +1752,9 @@ fn place_para(ctx: &mut Ctx, flow: &mut Flow, sections: &[Section], opts: &Layou
     let mut br = Breaker { toks, i: 0, done: false, trailing_break: false };
     let mut first = true;
     flow.y += rp.space_before;
-    let para_start_y = flow.y;
-    let para_start_page = flow.page;
+    // border segment on the current page: (top y, is the paragraph's first segment)
+    let pad = rp.border.as_ref().map(|b| b.padding).unwrap_or(0.0);
+    let mut seg = (flow.y - pad, true);
     let mut guard = 0;
     loop {
         guard += 1;
@@ -1542,15 +1768,25 @@ fn place_para(ctx: &mut Ctx, flow: &mut Flow, sections: &[Section], opts: &Layou
         let est_h = (mark.0 + mark.1) * rp.line_spacing;
         let (x0, x1, push) = avail_at(flow, flow.y, est_h, lx, right);
         if let Some(ny) = push {
-            flow.y = ny;
-            if flow.y > pg.content_bottom - flow.fn_h {
+            if ny > pg.content_bottom - flow.fn_h {
+                if !first {
+                    para_border(flow, &rp, flow.page, seg.0, flow.y + pad, seg.1, false);
+                }
                 finish_page(ctx, flow);
                 new_page(flow, sections, opts, false);
+                if first {
+                    move_floats(flow, img0, excl0, &mut anchor_top);
+                } else {
+                    seg = (flow.y, false);
+                }
+            } else {
+                flow.y = ny;
             }
             continue;
         }
         let avail = (x1 - x0).max(12.0);
-        let Some(d) = br.next(avail, x0 - pg.left - rp.indent_left) else { break };
+        // default tab stops count from the margin, as in free layout
+        let Some(d) = br.next(avail, x0 - pg.left) else { break };
         // footnotes referenced on this line
         let mut new_fn: Vec<u32> = Vec::new();
         for t in &br.toks[d.a..d.b] {
@@ -1581,8 +1817,18 @@ fn place_para(ctx: &mut Ctx, flow: &mut Flow, sections: &[Section], opts: &Layou
         let at_top = (flow.y - pg.content_top).abs() < 0.5 || flow.pageless;
         if flow.y + line.h > bottom + 0.01 && !at_top && !opts.pageless {
             br.rewind(&d);
+            if !first {
+                para_border(flow, &rp, flow.page, seg.0, flow.y + pad, seg.1, false);
+            }
             finish_page(ctx, flow);
             new_page(flow, sections, opts, false);
+            if first {
+                // the paragraph starts on the new page: so do its floating images
+                move_floats(flow, img0, excl0, &mut anchor_top);
+                seg = (flow.y - pad, true);
+            } else {
+                seg = (flow.y, false);
+            }
             continue;
         }
         flow.fn_h += fn_add;
@@ -1601,68 +1847,76 @@ fn place_para(ctx: &mut Ctx, flow: &mut Flow, sections: &[Section], opts: &Layou
         push_line(&mut flow.out, line);
         first = false;
         if d.page_break && !opts.pageless {
+            para_border(flow, &rp, flow.page, seg.0, flow.y + pad, seg.1, false);
             finish_page(ctx, flow);
             new_page(flow, sections, opts, false);
+            seg = (flow.y, false);
         }
         if br.done {
             break;
         }
     }
-    if let Some(b) = &rp.border {
-        let pg = &flow.out.pages[flow.page];
-        let (x0, x1) = (pg.left + rp.indent_left - b.padding, pg.right - rp.indent_right + b.padding);
-        let y0 = if flow.page == para_start_page { para_start_y - b.padding } else { pg.content_top };
-        let y1 = flow.y + b.padding;
-        let page = flow.page;
-        let mut ln = |a: (f32, f32), c: (f32, f32)| flow.out.decos.push(Deco::Line { page, x0: a.0, y0: a.1, x1: c.0, y1: c.1, width: b.width, color: b.color, dashed: false });
-        if b.top {
-            ln((x0, y0), (x1, y0));
-        }
-        if b.bottom {
-            ln((x0, y1), (x1, y1));
-        }
-        if b.left {
-            ln((x0, y0), (x0, y1));
-        }
-        if b.right {
-            ln((x1, y0), (x1, y1));
-        }
-    }
+    para_border(flow, &rp, flow.page, seg.0, flow.y + pad, seg.1, true);
     flow.y += rp.space_after;
 }
 
 fn place_table(ctx: &mut Ctx, flow: &mut Flow, sections: &[Section], opts: &LayoutOpts, t: &Table, bi: usize) {
     let mut pt: Option<PlacedTable> = None;
     let header_rows = (t.pinned_header_rows as usize).min(t.rows.len());
+    let width0 = flow.out.pages[flow.page].right - flow.out.pages[flow.page].left;
+    let floors = ctx.span_floors(t, Story::Body, bi, width0);
+    // no row of the table placed on the current page yet (pinned header copies aside)
+    let mut fresh_page = false;
     let mut r = 0;
     while r < t.rows.len() {
         let pg = flow.out.pages[flow.page].clone();
         let width = pg.right - pg.left;
-        let (mut rl, h) = ctx.table_row(t, r, Story::Body, bi, width);
-        let bottom = pg.content_bottom - flow.fn_h;
-        let at_top = (flow.y - pg.content_top).abs() < 0.5;
+        let (mut rl, h) = ctx.table_row(t, r, Story::Body, bi, width, floors[r]);
+        // footnotes referenced in this row go to the bottom of the page it lands on
+        let new_fn: Vec<u32> = row_footnotes(t, r).into_iter().filter(|id| !flow.fn_on_page.contains(id)).collect();
+        let mut fn_add = 0.0;
+        if !new_fn.is_empty() {
+            if flow.fn_on_page.is_empty() {
+                fn_add += 14.0;
+            }
+            for id in &new_fn {
+                if let Some(b) = ctx.tab.footnotes.get(id) {
+                    fn_add += ctx.blocks_free(b, Story::Footnote(*id), PIdx::top, width - 12.0).height;
+                }
+            }
+        }
+        let bottom = pg.content_bottom - flow.fn_h - fn_add;
+        let at_top = (flow.y - pg.content_top).abs() < 0.5 || fresh_page;
         if flow.y + h > bottom && !at_top && !opts.pageless {
             if let Some(p) = pt.take() {
                 flow.out.tables.push(p);
             }
             finish_page(ctx, flow);
             new_page(flow, sections, opts, false);
-            // repeat pinned header rows
+            fresh_page = true;
+            // repeat pinned header rows, unless they'd leave little room for the body
             if r >= header_rows && header_rows > 0 {
-                for hr in 0..header_rows {
-                    let pg = flow.out.pages[flow.page].clone();
-                    let (mut hl, hh) = ctx.table_row(t, hr, Story::Body, bi, pg.right - pg.left);
-                    // repeated rows are display-only: point them at the original paragraphs
-                    hl.shift(pg.left, flow.y, flow.page);
-                    for l in hl.lines {
-                        push_line(&mut flow.out, l);
+                let pg = flow.out.pages[flow.page].clone();
+                let w = pg.right - pg.left;
+                let heads: Vec<(Placed, f32)> = (0..header_rows).map(|hr| ctx.table_row(t, hr, Story::Body, bi, w, floors[hr])).collect();
+                let total: f32 = heads.iter().map(|x| x.1).sum();
+                if total < (pg.content_bottom - pg.content_top) * 0.5 {
+                    for (mut hl, hh) in heads {
+                        // repeated rows are display-only: their lines point at the original
+                        // paragraphs but don't become the caret's home
+                        hl.shift(pg.left, flow.y, flow.page);
+                        flow.out.lines.extend(hl.lines);
+                        flow.out.decos.extend(hl.decos);
+                        flow.out.images.extend(hl.images);
+                        flow.y += hh;
                     }
-                    flow.out.decos.extend(hl.decos);
-                    flow.y += hh;
                 }
             }
             continue;
         }
+        fresh_page = false;
+        flow.fn_h += fn_add;
+        flow.fn_on_page.extend(new_fn);
         rl.shift(pg.left, flow.y, flow.page);
         let p = pt.get_or_insert_with(|| PlacedTable {
             page: flow.page,
@@ -1684,8 +1938,17 @@ fn place_table(ctx: &mut Ctx, flow: &mut Flow, sections: &[Section], opts: &Layo
     if let Some(p) = pt {
         flow.out.tables.push(p);
     }
-    // a small gap after tables like Docs
-    flow.y += 0.0;
+}
+
+/// Footnotes referenced from the cells of row `r`, in order.
+fn row_footnotes(t: &Table, r: usize) -> Vec<u32> {
+    let mut v = Vec::new();
+    for c in &t.rows[r].cells {
+        if !c.covered {
+            v.extend(crate::model::ops::footnote_refs(&c.blocks));
+        }
+    }
+    v
 }
 
 fn place_toc(ctx: &mut Ctx, flow: &mut Flow, sections: &[Section], opts: &LayoutOpts, toc: &Toc, bi: usize) {
@@ -1714,14 +1977,14 @@ fn place_toc(ctx: &mut Ctx, flow: &mut Flow, sections: &[Section], opts: &Layout
             continue;
         }
         let mut p = Paragraph::new(StyleId::Normal);
-        let link = format!("#heading={id}");
+        let link = toc.show_links.then(|| format!("#heading={id}"));
+        let blue = toc.style == TocStyle::Links && toc.show_links;
         let mut run = Run::text(text.clone(), CharProps::default());
-        if toc.style == TocStyle::Links {
-            run.link = Some(link.clone());
+        run.link = link.clone();
+        if blue {
             run.props.underline = Some(true);
             run.props.color = Some(Rgb(0x11, 0x55, 0xCC));
         } else {
-            run.link = Some(link.clone());
             run.props.underline = Some(false);
             run.props.color = Some(Rgb::BLACK);
         }
@@ -1729,7 +1992,7 @@ fn place_toc(ctx: &mut Ctx, flow: &mut Flow, sections: &[Section], opts: &Layout
         p.props.indent_left = Some(18.0 * (*level as f32 - 1.0).max(0.0));
         p.props.space_after = Some(0.0);
         let pg = flow.out.pages[flow.page].clone();
-        let numbers = toc.style != TocStyle::Links;
+        let numbers = toc.show_numbers;
         let num_w = if numbers { 36.0 } else { 0.0 };
         let width = pg.right - pg.left;
         let mut pl = ctx.para_free(&p, Story::Body, PIdx::top(bi), width - num_w);
@@ -1743,7 +2006,7 @@ fn place_toc(ctx: &mut Ctx, flow: &mut Flow, sections: &[Section], opts: &Layout
         for (k, mut l) in pl.lines.into_iter().enumerate() {
             l.kind = LineKind::Toc(bi);
             for f in &mut l.frags {
-                if toc.style != TocStyle::Links {
+                if !blue {
                     f.underline = false;
                     f.color = Rgb::BLACK;
                 }
@@ -1757,7 +2020,7 @@ fn place_toc(ctx: &mut Ctx, flow: &mut Flow, sections: &[Section], opts: &Layout
                 if toc.style == TocStyle::Dotted {
                     let end = l.frags.last().map(|f| f.x + f.w).unwrap_or(l.text_x) + 4.0;
                     let dot_w = ctx.m.measure(".", font).width() * size / REF;
-                    let count = ((nx - 4.0 - end) / dot_w).max(0.0) as usize;
+                    let count = if dot_w > 0.0 { ((nx - 4.0 - end) / dot_w).clamp(0.0, 10_000.0) as usize } else { 0 };
                     if count > 0 {
                         let dots: String = ".".repeat(count);
                         let dw = dot_w * count as f32;
@@ -1801,7 +2064,7 @@ fn place_toc(ctx: &mut Ctx, flow: &mut Flow, sections: &[Section], opts: &Layout
                     asc: 0.0,
                     desc: 0.0,
                     kind: FragKind::Label,
-                    link: Some(format!("#heading={id}")),
+                    link: link.clone(),
                     comments: vec![],
                     rev: None,
                 });
@@ -1811,4 +2074,85 @@ fn place_toc(ctx: &mut Ctx, flow: &mut Flow, sections: &[Section], opts: &Layout
         flow.y += pl.height;
     }
     flow.y += 6.0;
+}
+
+#[cfg(test)]
+mod pagination_tests {
+    use super::*;
+    use crate::fonts::Metrics;
+
+    /// Every char half an em wide; line height one em.
+    struct Mono;
+    impl Measure for Mono {
+        fn measure(&mut self, text: &str, _f: FontKey) -> std::sync::Arc<Measured> {
+            std::sync::Arc::new(Measured { xs: (0..=text.chars().count()).map(|i| i as f32 * REF * 0.5).collect() })
+        }
+        fn metrics(&mut self, _f: FontKey) -> Metrics {
+            Metrics { ascent: REF * 0.8, height: REF }
+        }
+    }
+
+    fn opts() -> LayoutOpts {
+        LayoutOpts { pageless: false, pageless_width: 0.0, prev_heading_pages: HashMap::new() }
+    }
+
+    fn para(words: usize) -> Block {
+        Block::Para(Paragraph::with_text(StyleId::Normal, &"word ".repeat(words)))
+    }
+
+    #[test]
+    fn pinned_header_with_tall_rows_terminates() {
+        // header ~ a third of a page, body rows ~ most of a page: used to loop forever
+        let mut doc = Document::new();
+        let mut t = Table::new(6, 2, 468.0);
+        t.pinned_header_rows = 1;
+        t.rows[0].cells[0].blocks = vec![para(400)];
+        for r in 1..6 {
+            t.rows[r].cells[0].blocks = vec![para(900)];
+        }
+        doc.tabs[0].blocks = vec![Block::Table(t), para(1)];
+        let lay = layout_tab(&doc, 0, &mut Mono, &opts());
+        assert!(lay.pages.len() < 50, "{} pages", lay.pages.len());
+        // and a header taller than the page itself
+        let mut t = Table::new(4, 1, 468.0);
+        t.pinned_header_rows = 1;
+        t.rows[0].cells[0].blocks = vec![para(6000)];
+        doc.tabs[0].blocks = vec![Block::Table(t), para(1)];
+        let lay = layout_tab(&doc, 0, &mut Mono, &opts());
+        assert!(lay.pages.len() < 50, "{} pages", lay.pages.len());
+    }
+
+    #[test]
+    fn vertical_merge_gets_room() {
+        let mut doc = Document::new();
+        let mut t = Table::new(3, 2, 468.0);
+        t.rows[0].cells[0].blocks = vec![para(300)];
+        t.rows[0].cells[0].row_span = 3;
+        t.rows[1].cells[0].covered = true;
+        t.rows[2].cells[0].covered = true;
+        doc.tabs[0].blocks = vec![Block::Table(t), para(1)];
+        let lay = layout_tab(&doc, 0, &mut Mono, &opts());
+        let total: f32 = lay.tables.iter().flat_map(|p| p.rows.iter().map(|r| r.2)).sum();
+        let text_bottom = lay.lines.iter().filter(|l| l.pidx.cell.is_some()).map(|l| l.y + l.h).fold(0.0, f32::max);
+        let top = lay.tables[0].rows[0].1;
+        assert!(top + total >= text_bottom - 0.5, "rows end at {} but text at {text_bottom}", top + total);
+    }
+
+    #[test]
+    fn heading_stays_with_next_paragraph() {
+        for filler in 0..60 {
+            let mut doc = Document::new();
+            let mut blocks: Vec<Block> = (0..filler).map(|_| para(3)).collect();
+            let h = Paragraph::with_text(StyleId::H1, "Heading");
+            let hid = h.id;
+            blocks.push(Block::Para(h));
+            let next = Paragraph::with_text(StyleId::Normal, "Body text");
+            let nid = next.id;
+            blocks.push(Block::Para(next));
+            doc.tabs[0].blocks = blocks;
+            let lay = layout_tab(&doc, 0, &mut Mono, &opts());
+            let page = |id: u64| lay.lines.iter().find(|l| l.para_id == id).map(|l| l.page);
+            assert_eq!(page(hid), page(nid), "filler {filler}");
+        }
+    }
 }

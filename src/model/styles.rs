@@ -113,8 +113,24 @@ pub struct StyleDef {
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(from = "RawStyleSheet")]
 pub struct StyleSheet {
     pub defs: BTreeMap<StyleId, StyleDef>,
+}
+
+/// A stylesheet as stored in a file or the settings; may lack built-in styles.
+#[derive(Deserialize)]
+struct RawStyleSheet {
+    #[serde(default)]
+    defs: BTreeMap<StyleId, StyleDef>,
+}
+
+impl From<RawStyleSheet> for StyleSheet {
+    fn from(r: RawStyleSheet) -> Self {
+        let mut s = StyleSheet { defs: r.defs };
+        s.fill_missing();
+        s
+    }
 }
 
 pub const DEFAULT_FONT: &str = "Arimo";
@@ -183,8 +199,15 @@ impl Default for StyleSheet {
 }
 
 impl StyleSheet {
+    /// Add the default definition of every built-in style that is missing.
+    pub fn fill_missing(&mut self) {
+        for (id, d) in StyleSheet::default().defs {
+            self.defs.entry(id).or_insert(d);
+        }
+    }
     pub fn normal(&self) -> &StyleDef {
-        &self.defs[&StyleId::Normal]
+        static FALLBACK: std::sync::LazyLock<StyleDef> = std::sync::LazyLock::new(|| StyleSheet::default().defs[&StyleId::Normal].clone());
+        self.defs.get(&StyleId::Normal).unwrap_or(&FALLBACK)
     }
     /// Style definition merged on top of Normal.
     pub fn get(&self, id: StyleId) -> StyleDef {
@@ -220,6 +243,7 @@ impl StyleSheet {
             indent_right: p.indent_right.unwrap_or(0.0),
             indent_first: p.indent_first.unwrap_or(0.0),
             keep_with_next: p.keep_with_next.unwrap_or(false),
+            keep_together: p.keep_together.unwrap_or(false),
             page_break_before: p.page_break_before.unwrap_or(false),
             shading: p.shading,
             border: p.border.clone(),

@@ -20,6 +20,9 @@ pub enum Mode {
 pub enum EditKind {
     Typing,
     Deleting,
+    /// Continuous adjustment (dragging a handle, slider or ruler marker): every frame of
+    /// one gesture folds into a single undo step.
+    Adjust,
     Other,
 }
 
@@ -28,6 +31,8 @@ struct Snap {
     doc: Document,
     sel: Selection,
     tab: usize,
+    /// Content state id the snapshot had (for "unsaved changes" tracking).
+    state: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -62,8 +67,13 @@ pub struct Editor {
     redo: Vec<Snap>,
     last_kind: EditKind,
     last_time: f64,
+    /// Bumped on every change (cache key; never goes back).
     pub rev: u64,
-    pub saved_rev: u64,
+    /// Identity of the current content: restored by undo/redo, so undoing back to the
+    /// saved state makes the document clean again.
+    state: u64,
+    saved_state: u64,
+    next_state: u64,
     pub layout: Arc<DocLayout>,
     pub layout_key: (u64, usize, u32),
     pub zoom: f32,
@@ -74,6 +84,8 @@ pub struct Editor {
     pub sel_image: Option<Pos>,
     pub sel_toc: Option<usize>,
     pub paint_fmt: Option<(CharProps, ParaProps, StyleId, bool)>,
+    /// text formatting copied with Ctrl+Alt+C
+    pub copied_fmt: Option<CharProps>,
     pub author: String,
     pub active_comment: Option<u32>,
     pub find: FindState,
@@ -122,7 +134,9 @@ impl Editor {
             last_kind: EditKind::Other,
             last_time: 0.0,
             rev: 1,
-            saved_rev: 1,
+            state: 1,
+            saved_state: 1,
+            next_state: 2,
             layout: Arc::new(DocLayout::default()),
             layout_key: (0, usize::MAX, 0),
             zoom: 1.0,
@@ -133,6 +147,7 @@ impl Editor {
             sel_image: None,
             sel_toc: None,
             paint_fmt: None,
+            copied_fmt: None,
             author,
             active_comment: None,
             find: FindState { query: String::new(), replace: String::new(), match_case: false, regex: false, matches: vec![], current: 0, rev: 0 },
@@ -142,7 +157,15 @@ impl Editor {
     }
 
     pub fn dirty(&self) -> bool {
-        self.rev != self.saved_rev
+        self.state != self.saved_state
+    }
+    /// The current content is what's on disk.
+    pub fn mark_saved(&mut self) {
+        self.saved_state = self.state;
+    }
+    /// Force the "unsaved changes" state (e.g. a fresh document that was never saved).
+    pub fn mark_unsaved(&mut self) {
+        self.saved_state = 0;
     }
 
     pub fn tab(&self) -> &DocTab {
@@ -164,6 +187,68 @@ impl Editor {
     pub fn cur_para(&self) -> Option<&Paragraph> {
         self.para(&self.sel.head)
     }
+    /// Move the selected paragraphs past the block above (dir < 0) or below (Alt+Shift+Up/Down).
+    pub fn move_paras(&mut self, dir: i32, now: f64) {
+        if self.readonly() {
+            return;
+        }
+        let (a, b) = self.sel.ordered();
+        let same_container = a.story == b.story
+            && match (a.p.cell, b.p.cell) {
+                (None, None) => true,
+                (Some((r1, c1, _)), Some((r2, c2, _))) => a.p.block == b.p.block && r1 == r2 && c1 == c2,
+                _ => false,
+            };
+        if !same_container {
+            return;
+        }
+        let idx = |p: PIdx| p.cell.map(|c| c.2 as usize).unwrap_or(p.block as usize);
+        let (i0, i1) = (idx(a.p), idx(b.p));
+        let len = match self.blocks_mut(a.story) {
+            Some(blocks) => match a.p.cell {
+                None => blocks.len(),
+                Some(_) => crate::model::ops::container_mut(blocks, a.p).map(|(v, _)| v.len()).unwrap_or(0),
+            },
+            None => 0,
+        };
+        if (dir < 0 && i0 == 0) || (dir > 0 && i1 + 1 >= len) || i1 >= len {
+            return;
+        }
+        self.begin(EditKind::Other, now);
+        let story = a.story;
+        let cell_p = a.p;
+        let moved = {
+            let Some(blocks) = self.blocks_mut(story) else { return };
+            let v: &mut Vec<Block> = match cell_p.cell {
+                None => blocks,
+                Some(_) => match crate::model::ops::container_mut(blocks, cell_p) {
+                    Some((v, _)) => v,
+                    None => return,
+                },
+            };
+            if dir < 0 {
+                let other = v.remove(i0 - 1);
+                v.insert(i1, other);
+            } else {
+                let other = v.remove(i1 + 1);
+                v.insert(i0, other);
+            }
+            true
+        };
+        if moved {
+            let shift = |mut p: Pos| {
+                match &mut p.p.cell {
+                    Some(c) => c.2 = (c.2 as i64 + dir as i64) as u32,
+                    None => p.p.block = (p.p.block as i64 + dir as i64) as u32,
+                }
+                p
+            };
+            self.sel = Selection { anchor: shift(self.sel.anchor), head: shift(self.sel.head) };
+            self.changed();
+            self.want_scroll = true;
+        }
+    }
+
     pub fn readonly(&self) -> bool {
         self.mode == Mode::Viewing
     }
@@ -172,9 +257,10 @@ impl Editor {
 
     /// Record an undo point before a modification.
     pub fn begin(&mut self, kind: EditKind, now: f64) {
-        let coalesce = kind != EditKind::Other && kind == self.last_kind && now - self.last_time < 1.5;
+        let window = if kind == EditKind::Adjust { 0.5 } else { 1.5 };
+        let coalesce = kind != EditKind::Other && kind == self.last_kind && now - self.last_time < window;
         if !coalesce {
-            self.undo.push(Snap { doc: self.doc.clone(), sel: self.sel, tab: self.tab });
+            self.undo.push(Snap { doc: self.doc.clone(), sel: self.sel, tab: self.tab, state: self.state });
             if self.undo.len() > 300 {
                 self.undo.remove(0);
             }
@@ -185,6 +271,8 @@ impl Editor {
     }
     pub fn changed(&mut self) {
         self.rev += 1;
+        self.state = self.next_state;
+        self.next_state += 1;
         self.want_scroll = true;
         self.sel_toc = None;
     }
@@ -199,25 +287,27 @@ impl Editor {
     }
     pub fn undo(&mut self) {
         if let Some(s) = self.undo.pop() {
-            self.redo.push(Snap { doc: self.doc.clone(), sel: self.sel, tab: self.tab });
-            self.doc = s.doc;
-            self.sel = s.sel;
-            self.tab = s.tab;
-            self.changed();
-            self.last_kind = EditKind::Other;
-            self.fix_sel();
+            self.redo.push(Snap { doc: self.doc.clone(), sel: self.sel, tab: self.tab, state: self.state });
+            self.restore(s);
         }
     }
     pub fn redo(&mut self) {
         if let Some(s) = self.redo.pop() {
-            self.undo.push(Snap { doc: self.doc.clone(), sel: self.sel, tab: self.tab });
-            self.doc = s.doc;
-            self.sel = s.sel;
-            self.tab = s.tab;
-            self.changed();
-            self.last_kind = EditKind::Other;
-            self.fix_sel();
+            self.undo.push(Snap { doc: self.doc.clone(), sel: self.sel, tab: self.tab, state: self.state });
+            self.restore(s);
         }
+    }
+    fn restore(&mut self, s: Snap) {
+        self.doc = s.doc;
+        self.sel = s.sel;
+        self.tab = s.tab;
+        self.changed();
+        self.state = s.state;
+        self.last_kind = EditKind::Other;
+        self.sel_image = None;
+        self.sel_toc = None;
+        self.pending = None;
+        self.fix_sel();
     }
 
     /// Clamp the selection to valid positions.
@@ -242,6 +332,15 @@ impl Editor {
         let a = fix(self, self.sel.anchor);
         let h = fix(self, self.sel.head);
         self.sel = Selection { anchor: if a.story == h.story { a } else { h }, head: h };
+        if h.story == Story::Body {
+            self.page_hint = None;
+        }
+        // an image selection must still point at an image
+        if let Some(ip) = self.sel_image {
+            if self.selected_image_obj().is_none() || ip.story != h.story {
+                self.sel_image = None;
+            }
+        }
     }
 
     pub fn set_caret(&mut self, p: Pos) {
@@ -475,8 +574,10 @@ impl Editor {
             }
             // auto links
             if prefs.auto_links {
-                let word_start = before[..before.len() - 1].rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
-                let word = &before[word_start..before.len() - 1];
+                // `before` ends with the space just typed
+                let head = &before[..before.len() - ch.len_utf8()];
+                let word_start = head.rfind(char::is_whitespace).map(|i| i + head[i..].chars().next().map_or(1, char::len_utf8)).unwrap_or(0);
+                let word = &head[word_start..];
                 let is_url = word.starts_with("http://") || word.starts_with("https://") || (word.starts_with("www.") && word.len() > 6);
                 if is_url {
                     let wn = word.chars().count();
@@ -523,31 +624,54 @@ impl Editor {
         if pos.off < n {
             return;
         }
-        let a = pos.off - n;
-        let props = self.para(&pos).and_then(|p| p.run_at(a + 1)).map(|r| r.props.clone()).unwrap_or_default();
-        let wn = with.chars().count();
-        if let Some(b) = self.blocks_mut(pos.story) {
-            if let Some(p) = para_in_mut(b, pos.p) {
-                para_delete(p, a, pos.off);
-                if !with.is_empty() {
-                    para_insert_runs(p, a, vec![Run::text(with, props)]);
-                }
-            }
-        }
-        self.sel = Selection::caret(Pos { off: a + wn, ..pos });
+        let (_, end) = self.replace_range(pos, pos.off - n, pos.off, with);
+        self.sel = Selection::caret(Pos { off: end, ..pos });
         self.changed();
     }
 
+    /// Replace the char at `off` (before the caret) with `ch`, keeping the caret after it.
     fn replace_at(&mut self, off: usize, ch: &str) {
         let pos = self.sel.head;
-        let props = self.para(&pos).and_then(|p| p.run_at(off + 1)).map(|r| r.props.clone()).unwrap_or_default();
-        if let Some(b) = self.blocks_mut(pos.story) {
-            if let Some(p) = para_in_mut(b, pos.p) {
-                para_delete(p, off, off + 1);
-                para_insert_runs(p, off, vec![Run::text(ch, props)]);
+        let old_len = self.para(&pos).map(|p| p.len()).unwrap_or(0);
+        self.replace_range(pos, off, off + 1, ch);
+        let new_len = self.para(&pos).map(|p| p.len()).unwrap_or(0);
+        let caret = (pos.off + new_len).saturating_sub(old_len);
+        self.sel = Selection::caret(Pos { off: caret, ..pos });
+        self.changed();
+    }
+
+    /// Replace chars [a,b) of the paragraph at `at` with `with`, keeping the replaced run's
+    /// formatting, link, comments and revision. In Suggesting mode text that isn't the
+    /// author's own pending insertion is marked deleted and the replacement is a tracked
+    /// insertion. Returns the range of the inserted text.
+    fn replace_range(&mut self, at: Pos, a: usize, b: usize, with: &str) -> (usize, usize) {
+        let tmpl = self.para(&at).and_then(|p| p.run_at(a + 1)).filter(|r| r.inline.is_none()).cloned().unwrap_or_default();
+        let author = self.author.clone();
+        let own = |r: &Run| matches!(&r.rev, Some(v) if v.kind == RevKind::Insert && v.author == author);
+        let all_own = self.para(&at).map(|p| para_slice(p, a, b).iter().all(own)).unwrap_or(true);
+        let wn = with.chars().count();
+        if self.mode == Mode::Suggesting && !all_own {
+            let before = self.para(&at).map(|p| p.len()).unwrap_or(0);
+            self.suggest_delete(Pos { off: a, ..at }, Pos { off: b, ..at });
+            let after = self.para(&at).map(|p| p.len()).unwrap_or(0);
+            let ins = b - (before - after).min(b - a);
+            if !with.is_empty() {
+                let mut run = Run { text: with.to_string(), rev: self.new_rev(RevKind::Insert), ..tmpl };
+                run.inline = None;
+                if let Some(p) = self.tab_mut().para_mut(at.story, at.p) {
+                    para_insert_runs(p, ins, vec![run]);
+                }
+            }
+            return (ins, ins + wn);
+        }
+        let run = Run { text: with.to_string(), inline: None, ..tmpl };
+        if let Some(p) = self.tab_mut().para_mut(at.story, at.p) {
+            para_delete(p, a, b);
+            if !with.is_empty() {
+                para_insert_runs(p, a, vec![run]);
             }
         }
-        self.changed();
+        (a, a + wn)
     }
 
     pub fn insert_run(&mut self, run: Run, now: f64) {
@@ -638,6 +762,12 @@ impl Editor {
             // merge with previous paragraph (same container only)
             let blocks = self.blocks(pos.story);
             let Some(prev) = prev_para(blocks, pos.p) else { return };
+            if self.mode == Mode::Suggesting {
+                // paragraph joins can't be tracked as suggestions: just step back
+                let plen = para_in(blocks, prev).map(|p| p.len()).unwrap_or(0);
+                self.set_caret(Pos { p: prev, off: plen, ..pos });
+                return;
+            }
             let same_container = prev.block == pos.p.block && prev.cell.map(|c| (c.0, c.1)) == pos.p.cell.map(|c| (c.0, c.1))
                 || prev.cell.is_none() && pos.p.cell.is_none() && prev.block + 1 == pos.p.block;
             if !same_container {
@@ -703,6 +833,11 @@ impl Editor {
             let same = next.block == pos.p.block && next.cell.map(|c| (c.0, c.1)) == pos.p.cell.map(|c| (c.0, c.1))
                 || next.cell.is_none() && pos.p.cell.is_none() && next.block == pos.p.block + 1;
             if !same {
+                return;
+            }
+            if self.mode == Mode::Suggesting {
+                // paragraph joins can't be tracked as suggestions: just step forward
+                self.set_caret(Pos { p: next, off: 0, ..pos });
                 return;
             }
             self.begin(EditKind::Deleting, now);
@@ -872,7 +1007,15 @@ impl Editor {
         let Some(li) = layout.line_of(&pos, self.page_hint) else { return };
         let cur = &layout.lines[li];
         let x = self.pref_x.unwrap_or_else(|| cur.x_of(pos.off));
-        let page_y = |pg: usize| -> f32 { layout.pages[..pg.min(layout.pages.len())].iter().map(|p| p.h + 12.0).sum() };
+        // top of each page in one continuous column (prefix sums, not a sum per line)
+        let mut tops = Vec::with_capacity(layout.pages.len() + 1);
+        let mut acc = 0.0f32;
+        for p in &layout.pages {
+            tops.push(acc);
+            acc += p.h + 12.0;
+        }
+        tops.push(acc);
+        let page_y = |pg: usize| -> f32 { tops[pg.min(tops.len() - 1)] };
         let cy = page_y(cur.page) + cur.y + cur.h / 2.0;
         let target_y = cy + dir as f32 * page_jump.unwrap_or(0.0);
         let mut best: Option<(usize, f32)> = None;
@@ -1056,16 +1199,31 @@ impl Editor {
         self.apply_char(now, move |c| set(c, on));
     }
 
-    pub fn apply_para(&mut self, now: f64, mut f: impl FnMut(&mut Paragraph)) {
+    pub fn apply_para(&mut self, now: f64, f: impl FnMut(&mut Paragraph)) {
         if self.readonly() {
             return;
         }
         self.begin(EditKind::Other, now);
+        self.apply_para_nosnap(f);
+        self.changed();
+    }
+
+    /// [`Self::apply_para`] for continuous adjustments (ruler drags): one undo step per gesture.
+    pub fn adjust_para(&mut self, now: f64, f: impl FnMut(&mut Paragraph)) {
+        if self.readonly() {
+            return;
+        }
+        self.begin(EditKind::Adjust, now);
+        self.apply_para_nosnap(f);
+        self.changed();
+    }
+
+    /// [`Self::apply_para`] without its own undo point (the caller made one).
+    fn apply_para_nosnap(&mut self, mut f: impl FnMut(&mut Paragraph)) {
         let (s, e) = self.sel.ordered();
         if let Some(b) = self.blocks_mut(s.story) {
             apply_paras(b, s, e, &mut f);
         }
-        self.changed();
     }
 
     pub fn set_style(&mut self, st: StyleId, now: f64) {
@@ -1078,6 +1236,7 @@ impl Editor {
                 r.props.bold = None;
                 r.props.color = None;
                 r.props.italic = None;
+                r.props.underline = None;
             }
             p.mark = CharProps::default();
         });
@@ -1085,10 +1244,25 @@ impl Editor {
 
     /// "Update 'Heading 1' to match": take the caret formatting into the style definition.
     pub fn update_style_to_match(&mut self, now: f64) {
+        let Some(st) = self.cur_para().map(|p| p.style) else { return };
+        self.update_style_to_match_as(st, now);
+    }
+
+    /// "Update '<style>' to match": the style takes the caret formatting and the caret
+    /// paragraph takes the style.
+    pub fn update_style_to_match_as(&mut self, st: StyleId, now: f64) {
+        if self.readonly() {
+            return;
+        }
         let Some(p) = self.cur_para().cloned() else { return };
         let rc = self.caret_char();
-        let st = p.style;
         self.begin(EditKind::Other, now);
+        if p.style != st {
+            let pos = self.sel.head;
+            if let Some(q) = self.tab_mut().para_mut(pos.story, pos.p) {
+                q.style = st;
+            }
+        }
         let def = self.doc.styles.defs.entry(st).or_insert(StyleDef { char: CharProps::default(), para: ParaProps::default() });
         def.char.font = Some(rc.font.clone());
         def.char.size = Some(rc.size);
@@ -1101,14 +1275,14 @@ impl Editor {
         def.para = def.para.merged(&ParaProps { align: props.align, line_spacing: props.line_spacing, space_before: props.space_before, space_after: props.space_after, ..Default::default() });
         // strip direct formatting from all paragraphs of this style
         for t in &mut self.doc.tabs {
-            for_each_para_mut(&mut t.blocks, &mut |q| {
+            t.for_each_story_mut(&mut |b| for_each_para_mut(b, &mut |q| {
                 if q.style == st {
                     for r in &mut q.runs {
                         r.props = CharProps { highlight: r.props.highlight, vert: r.props.vert, strike: r.props.strike, ..Default::default() };
                     }
                     q.mark = CharProps::default();
                 }
-            });
+            }));
         }
         self.changed();
     }
@@ -1144,9 +1318,8 @@ impl Editor {
     }
 
     pub fn indent(&mut self, delta: i32, now: f64) {
-        let has_list = self.cur_para().map(|p| p.list.is_some()).unwrap_or(false);
         self.apply_para(now, |p| {
-            if has_list && p.list.is_some() {
+            if p.list.is_some() {
                 if let Some(l) = &mut p.list {
                     l.level = (l.level as i32 + delta).clamp(0, 8) as u8;
                 }
@@ -1158,6 +1331,9 @@ impl Editor {
     }
 
     pub fn toggle_list(&mut self, kind: ListKind, preset: Option<u8>, now: f64) {
+        if self.readonly() {
+            return;
+        }
         let cur = self.cur_para().and_then(|p| p.list.clone());
         let same_kind = cur.as_ref().and_then(|l| self.doc.lists.get(&l.list)).map(|d| d.kind == kind).unwrap_or(false);
         if same_kind && preset.is_none() {
@@ -1168,6 +1344,8 @@ impl Editor {
             });
             return;
         }
+        // one undo point covering both the list definition and the paragraphs
+        self.begin(EditKind::Other, now);
         let id = match (&cur, same_kind) {
             (Some(l), true) => {
                 if let (Some(pr), Some(def)) = (preset, self.doc.lists.get_mut(&l.list)) {
@@ -1185,12 +1363,26 @@ impl Editor {
                 }
             }
         };
-        self.apply_para(now, |p| {
+        self.apply_para_nosnap(|p| {
             let level = p.list.as_ref().map(|l| l.level).unwrap_or(0);
             p.list = Some(ListItem { list: id, level, checked: false });
             p.props.indent_left = None;
             p.props.indent_first = None;
         });
+        // a list definition no paragraph uses any more is dropped
+        let used: std::collections::HashSet<u32> = {
+            let mut u = std::collections::HashSet::new();
+            for t in &self.doc.tabs {
+                t.for_each_story(&mut |b| for_each_para(b, &mut |p| {
+                    if let Some(l) = &p.list {
+                        u.insert(l.list);
+                    }
+                }));
+            }
+            u
+        };
+        self.doc.lists.retain(|k, _| used.contains(k));
+        self.changed();
     }
 
     // ------------------------------------------------------------ clipboard
@@ -1373,19 +1565,16 @@ impl Editor {
         if n == 0 {
             return 0;
         }
+        if self.readonly() {
+            return 0;
+        }
         self.begin(EditKind::Other, now);
         let rep = self.find.replace.clone();
         // replace from the end so earlier offsets stay valid
         let matches: Vec<(Pos, Pos)> = self.find.matches.iter().rev().cloned().collect();
         for (a, b) in matches {
-            let props = self.para(&a).and_then(|p| p.run_at(a.off + 1)).map(|r| r.props.clone()).unwrap_or_default();
-            if let Some(bl) = self.blocks_mut(a.story) {
-                if let Some(p) = para_in_mut(bl, a.p) {
-                    para_delete(p, a.off, b.off);
-                    if !rep.is_empty() {
-                        para_insert_runs(p, a.off, vec![Run::text(rep.clone(), props)]);
-                    }
-                }
+            if a.p == b.p {
+                self.replace_range(a, a.off, b.off, &rep);
             }
         }
         self.changed();
@@ -1396,60 +1585,12 @@ impl Editor {
 
     // ------------------------------------------------------------ revisions
 
-    pub fn accept_revision(&mut self, id: u32, accept: bool, now: f64) {
-        self.begin(EditKind::Other, now);
-        for t in &mut self.doc.tabs {
-            for_each_para_mut(&mut t.blocks, &mut |p| {
-                for r in &mut p.runs {
-                    if let Some(rv) = &r.rev {
-                        if rv.id == id {
-                            let keep = (rv.kind == RevKind::Insert) == accept;
-                            if keep {
-                                r.rev = None;
-                            } else {
-                                r.text.clear();
-                            }
-                        }
-                    }
-                }
-                p.normalize();
-            });
-        }
-        self.changed();
-        self.fix_sel();
-    }
-
-    pub fn all_revisions(&self) -> Vec<(Revision, String, Pos)> {
-        let mut out: Vec<(Revision, String, Pos)> = Vec::new();
-        let story = Story::Body;
-        for pi in all_paras(&self.tab().blocks) {
-            if let Some(p) = para_in(&self.tab().blocks, pi) {
-                let mut off = 0;
-                for r in &p.runs {
-                    if let Some(rv) = &r.rev {
-                        if let Some(e) = out.iter_mut().find(|e| e.0.id == rv.id) {
-                            e.1.push_str(&r.text);
-                        } else {
-                            out.push((rv.clone(), r.text.clone(), Pos { story, p: pi, off }));
-                        }
-                    }
-                    off += r.len();
-                }
-            }
-        }
-        out
-    }
-
-    pub fn accept_all(&mut self, accept: bool, now: f64) {
-        let ids: Vec<u32> = self.all_revisions().iter().map(|r| r.0.id).collect();
-        if ids.is_empty() {
-            return;
-        }
-        self.begin(EditKind::Other, now);
-        for t in &mut self.doc.tabs {
-            for_each_para_mut(&mut t.blocks, &mut |p| {
-                for r in &mut p.runs {
-                    if let Some(rv) = &r.rev {
+    /// Accept or reject the runs of revisions matching `which` in `blocks`.
+    fn resolve_revs(blocks: &mut [Block], accept: bool, which: &dyn Fn(u32) -> bool) {
+        for_each_para_mut(blocks, &mut |p| {
+            for r in &mut p.runs {
+                if let Some(rv) = &r.rev {
+                    if which(rv.id) {
                         let keep = (rv.kind == RevKind::Insert) == accept;
                         if keep {
                             r.rev = None;
@@ -1458,9 +1599,59 @@ impl Editor {
                         }
                     }
                 }
-                p.normalize();
-            });
+            }
+            p.normalize();
+        });
+    }
+
+    pub fn accept_revision(&mut self, id: u32, accept: bool, now: f64) {
+        if self.readonly() {
+            return;
         }
+        self.begin(EditKind::Other, now);
+        for t in &mut self.doc.tabs {
+            t.for_each_story_mut(&mut |b| Self::resolve_revs(b, accept, &|r| r == id));
+        }
+        self.changed();
+        self.fix_sel();
+    }
+
+    /// Suggestions in the current tab (body, headers/footers and footnotes), one entry per
+    /// revision id and story.
+    pub fn all_revisions(&self) -> Vec<(Revision, String, Pos)> {
+        let mut out: Vec<(Revision, String, Pos)> = Vec::new();
+        for story in self.tab().stories() {
+            let blocks = self.blocks(story);
+            for pi in all_paras(blocks) {
+                if let Some(p) = para_in(blocks, pi) {
+                    let mut off = 0;
+                    for r in &p.runs {
+                        if let Some(rv) = &r.rev {
+                            if let Some(e) = out.iter_mut().find(|e| e.0.id == rv.id && e.2.story == story) {
+                                e.1.push_str(&r.text);
+                            } else {
+                                out.push((rv.clone(), r.text.clone(), Pos { story, p: pi, off }));
+                            }
+                        }
+                        off += r.len();
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Accept/reject every suggestion listed by [`Self::all_revisions`] (the current tab).
+    pub fn accept_all(&mut self, accept: bool, now: f64) {
+        if self.readonly() {
+            return;
+        }
+        let ids: std::collections::HashSet<u32> = self.all_revisions().iter().map(|r| r.0.id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        self.begin(EditKind::Other, now);
+        self.tab_mut().for_each_story_mut(&mut |b| Self::resolve_revs(b, accept, &|r| ids.contains(&r)));
         self.changed();
         self.fix_sel();
     }
@@ -1493,21 +1684,35 @@ impl Editor {
         self.begin(EditKind::Other, now);
         self.doc.comments.retain(|c| c.id != id);
         for t in &mut self.doc.tabs {
-            strip_comment(&mut t.blocks, id);
+            t.for_each_story_mut(&mut |b| strip_comment(b, id));
         }
         self.changed();
     }
 
-    /// Location of the first anchor of a comment.
+    /// Location of the first anchor of a comment in the current tab.
     pub fn comment_anchor(&self, id: u32) -> Option<Pos> {
-        for pi in all_paras(&self.tab().blocks) {
-            if let Some(p) = para_in(&self.tab().blocks, pi) {
-                let mut off = 0;
-                for r in &p.runs {
-                    if r.comments.contains(&id) {
-                        return Some(Pos { story: Story::Body, p: pi, off });
+        self.comment_location(id).filter(|(t, _)| *t == self.tab).map(|(_, p)| p)
+    }
+
+    /// Tab and position of the first anchor of a comment, searching every tab and story
+    /// (current tab first).
+    pub fn comment_location(&self, id: u32) -> Option<(usize, Pos)> {
+        let cur = self.tab.min(self.doc.tabs.len() - 1);
+        let order = std::iter::once(cur).chain((0..self.doc.tabs.len()).filter(move |t| *t != cur));
+        for ti in order {
+            let tab = &self.doc.tabs[ti];
+            for story in tab.stories() {
+                let Some(blocks) = tab.story_blocks(story) else { continue };
+                for pi in all_paras(blocks) {
+                    if let Some(p) = para_in(blocks, pi) {
+                        let mut off = 0;
+                        for r in &p.runs {
+                            if r.comments.contains(&id) {
+                                return Some((ti, Pos { story, p: pi, off }));
+                            }
+                            off += r.len();
+                        }
                     }
-                    off += r.len();
                 }
             }
         }
@@ -1529,9 +1734,23 @@ impl Editor {
         }
     }
 
+    /// Change the selected image (one undo step).
     pub fn update_image(&mut self, now: f64, f: impl FnOnce(&mut ImageObj)) {
+        self.change_image(EditKind::Other, now, f);
+    }
+
+    /// Change the selected image continuously (slider or handle drag): the frames of one
+    /// gesture make a single undo step.
+    pub fn adjust_image(&mut self, now: f64, f: impl FnOnce(&mut ImageObj)) {
+        self.change_image(EditKind::Adjust, now, f);
+    }
+
+    fn change_image(&mut self, kind: EditKind, now: f64, f: impl FnOnce(&mut ImageObj)) {
+        if self.readonly() {
+            return;
+        }
         let Some(pos) = self.sel_image else { return };
-        self.begin(EditKind::Other, now);
+        self.begin(kind, now);
         if let Some(p) = self.tab_mut().para_mut(pos.story, pos.p) {
             let (ri, _) = p.locate(pos.off + 1);
             if let Some(r) = p.runs.get_mut(ri) {
@@ -1568,8 +1787,8 @@ impl Editor {
     pub fn word_count(&self, selection_only: bool) -> (usize, usize, usize) {
         let text = if selection_only && !self.sel.is_caret() { self.selected_text() } else { self.doc.all_text(Some(self.tab)) };
         let words = text.unicode_words().count();
-        let chars = text.chars().filter(|c| *c != '\n').count();
-        let no_spaces = text.chars().filter(|c| !c.is_whitespace()).count();
+        let chars = text.chars().filter(|c| *c != '\n' && *c != OBJ).count();
+        let no_spaces = text.chars().filter(|c| !c.is_whitespace() && *c != OBJ).count();
         (words, chars, no_spaces)
     }
 

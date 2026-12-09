@@ -38,7 +38,8 @@ impl Rgb {
             }
             return None;
         }
-        if s.len() != 6 {
+        // byte slicing below needs ASCII (and from_str_radix would accept a '+')
+        if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let p = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).ok();
@@ -169,6 +170,7 @@ pub struct ResolvedPara {
     pub indent_right: f32,
     pub indent_first: f32,
     pub keep_with_next: bool,
+    pub keep_together: bool,
     pub page_break_before: bool,
     pub shading: Option<Rgb>,
     pub border: Option<ParaBorder>,
@@ -232,6 +234,19 @@ pub struct ImageObj {
 }
 
 impl ImageObj {
+    /// Crop fractions made safe to use: finite, non-negative and leaving some of the
+    /// image on each axis (imported files may say anything).
+    pub fn crop_fracs(&self) -> [f32; 4] {
+        let mut c = self.crop.map(|v| if v.is_finite() { v.clamp(0.0, 0.95) } else { 0.0 });
+        for (a, b) in [(0, 2), (1, 3)] {
+            let sum = c[a] + c[b];
+            if sum > 0.95 {
+                c[a] *= 0.95 / sum;
+                c[b] *= 0.95 / sum;
+            }
+        }
+        c
+    }
     pub fn new(key: String, width: f32, height: f32) -> Self {
         ImageObj {
             key,
@@ -328,6 +343,9 @@ pub struct ListDef {
     pub kind: ListKind,
     /// Preset index (glyph set / number format set).
     pub preset: u8,
+    /// First number of the top level (numbered lists); `None` = 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -873,7 +891,7 @@ impl Document {
 
     pub fn new_list(&mut self, kind: ListKind, preset: u8) -> u32 {
         let id = self.lists.keys().next_back().copied().unwrap_or(0) + 1;
-        self.lists.insert(id, ListDef { kind, preset });
+        self.lists.insert(id, ListDef { kind, preset, start: None });
         id
     }
 
@@ -941,6 +959,28 @@ impl Document {
             blocks_text(&t.blocks, &mut s);
         }
         s
+    }
+}
+
+impl Document {
+    /// Nothing worth saving: only empty, unlisted body paragraphs and no headers,
+    /// footers, footnotes, objects, tables, watermark, comments or citations.
+    pub fn is_blank(&self) -> bool {
+        let blank_blocks = |blocks: &[Block]| {
+            blocks.iter().all(|b| match b {
+                Block::Para(p) => p.list.is_none() && p.runs.iter().all(|r| r.inline.is_none() && r.text.trim().is_empty()),
+                _ => false,
+            })
+        };
+        self.watermark.is_none()
+            && self.comments.is_empty()
+            && self.citations.is_empty()
+            && self.tabs.len() <= 1
+            && self.tabs.iter().all(|t| {
+                t.footnotes.is_empty()
+                    && blank_blocks(&t.blocks)
+                    && t.sections().iter().all(|(_, s)| s.header.is_none() && s.footer.is_none() && s.header_first.is_none() && s.footer_first.is_none())
+            })
     }
 }
 

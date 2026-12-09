@@ -127,9 +127,12 @@ impl DrawingSpec {
             x1 = x1.max(x + w + pad);
             y1 = y1.max(y + h + pad);
             if s.kind == ShapeKind::Text {
-                let tw = text_width(&s.text, FontKey { fam: 0, bold: s.bold, italic: false }, s.font_size);
+                // every line (as `draw_shape` lays them out: 1.25 line height)
+                let font = FontKey { fam: 0, bold: s.bold, italic: false };
+                let tw = s.text.lines().map(|l| text_width(l, font, s.font_size)).fold(0.0f32, f32::max);
+                let n = s.text.lines().count().max(1) as f32;
                 x1 = x1.max(x + tw + 8.0);
-                y1 = y1.max(y + s.font_size * 1.5);
+                y1 = y1.max(y + n * s.font_size * 1.25 + s.font_size * 0.5);
             }
         }
         (x0.max(0.0), y0.max(0.0), (x1 - x0.max(0.0)).max(4.0), (y1 - y0.max(0.0)).max(4.0))

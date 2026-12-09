@@ -140,6 +140,15 @@ pub enum Action {
     ClearFormatting,
     BordersShading,
     PaintFormat,
+    /// Ctrl+Alt+C / Ctrl+Alt+V: copy / paste text formatting
+    CopyFormat,
+    PasteFormat,
+    /// Ctrl+G / Ctrl+Shift+G
+    FindNext,
+    FindPrev,
+    /// Alt+Shift+Up / Alt+Shift+Down
+    MoveParaUp,
+    MoveParaDown,
     // Tools
     SpellCheck,
     ToggleSpellUnderline,
@@ -311,6 +320,12 @@ impl Action {
             ClearFormatting => "Clear formatting",
             BordersShading => "Borders and shading",
             PaintFormat => "Paint format",
+            CopyFormat => "Copy text formatting",
+            PasteFormat => "Paste text formatting",
+            FindNext => "Find again",
+            FindPrev => "Find previous",
+            MoveParaUp => "Move paragraph up",
+            MoveParaDown => "Move paragraph down",
             SpellCheck => "Spell check",
             ToggleSpellUnderline => "Show spelling suggestions",
             WordCount => "Word count",

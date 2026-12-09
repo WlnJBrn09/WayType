@@ -84,12 +84,25 @@ pub fn show(app: &mut App, ui: &mut Ui, side: Side) {
         app.ui.side = None;
         return;
     }
+    // Viewing mode: panels that change the document are shown but can't be used
+    // (the comment list stays usable for navigation; its edit controls check the mode).
+    let ro = app.ed.readonly();
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match side {
-        Side::ImageOptions => image_options(app, ui),
-        Side::Citations { form, editing } => citations(app, ui, form, editing),
-        Side::Toc => toc_panel(app, ui),
-        Side::BuildingBlocks => blocks_panel(app, ui),
-        Side::Watermark { image } => watermark(app, ui, image),
+        Side::ImageOptions => {
+            ui.add_enabled_ui(!ro, |ui| image_options(app, ui));
+        }
+        Side::Citations { form, editing } => {
+            ui.add_enabled_ui(!ro, |ui| citations(app, ui, form, editing));
+        }
+        Side::Toc => {
+            ui.add_enabled_ui(!ro, |ui| toc_panel(app, ui));
+        }
+        Side::BuildingBlocks => {
+            ui.add_enabled_ui(!ro, |ui| blocks_panel(app, ui));
+        }
+        Side::Watermark { image } => {
+            ui.add_enabled_ui(!ro, |ui| watermark(app, ui, image));
+        }
         Side::Comments => comments(app, ui),
         Side::Suggestions => suggestions(app, ui),
     });
@@ -228,7 +241,7 @@ fn image_options(app: &mut App, ui: &mut Ui) {
     });
     if m != img {
         let nm = m.clone();
-        app.ed.update_image(t, move |i| *i = nm.clone());
+        app.ed.adjust_image(t, move |i| *i = nm.clone());
     }
 }
 
@@ -437,8 +450,11 @@ fn toc_panel(app: &mut App, ui: &mut Ui) {
             label_medium(ui, "Formatting", 14.0, TEXT);
             ui.add_space(4.0);
             for (st, l) in [(TocStyle::PlainNumbers, "Plain text"), (TocStyle::Dotted, "Dotted"), (TocStyle::Links, "With blue links")] {
-                if radio(ui, m.style == st, l).clicked() {
+                if radio(ui, m.style == st, l).clicked() && m.style != st {
                     m.style = st;
+                    // each style starts from its usual options
+                    m.show_numbers = st != TocStyle::Links;
+                    m.show_links = true;
                 }
             }
             ui.add_space(10.0);
@@ -591,7 +607,8 @@ fn watermark(app: &mut App, ui: &mut Ui, image_tab: bool) {
     });
     let has_content = !wm.text.trim().is_empty() || wm.image.is_some();
     let new = if has_content { Some(wm) } else { None };
-    if new != cur && has_content {
+    // clearing the text (with no image) removes the watermark
+    if new != cur && !app.ed.readonly() {
         app.ed.begin(EditKind::Typing, t);
         app.ed.doc.watermark = new;
         app.ed.changed();
@@ -648,7 +665,7 @@ fn comments(app: &mut App, ui: &mut Ui) {
                     if !c.replies.is_empty() {
                         label(ui, &format!("{} repl{}", c.replies.len(), if c.replies.len() == 1 { "y" } else { "ies" }), 12.0, ACCENT_DARK);
                     }
-                    if c.resolved {
+                    if c.resolved && !app.ed.readonly() {
                         if ui.add(egui::Label::new(egui::RichText::new("Re-open").font(ui_font_medium(13.0)).color(ACCENT_DARK)).sense(Sense::click())).clicked() {
                             app.ed.begin(EditKind::Other, t);
                             if let Some(cm) = app.ed.doc.comment_mut(c.id) {
@@ -661,7 +678,12 @@ fn comments(app: &mut App, ui: &mut Ui) {
                 .response;
             let resp = ui.interact(resp.rect, Id::unique(("cmt_list", c.id)), Sense::click());
             if resp.clicked() {
-                if let Some(p) = app.ed.comment_anchor(c.id) {
+                // the comment may be anchored in another tab, a header/footer or a footnote
+                if let Some((ti, p)) = app.ed.comment_location(c.id) {
+                    if ti != app.ed.tab {
+                        app.ed.tab = ti;
+                        app.ui.scroll_to = Some(0.0);
+                    }
                     app.ed.set_caret(p);
                     app.ed.want_scroll = true;
                     app.ed.active_comment = Some(c.id);

@@ -171,9 +171,12 @@ fn block_decision_log(_doc: &mut Document) -> Vec<Block> {
 
 /// Original geometric artwork (overlapping triangles) used by templates.
 pub fn geometric_art(w: u32, h: u32, palette: &[Rgb]) -> Vec<u8> {
-    let mut pm = Pixmap::new(w, h).unwrap();
+    let mut pm = Pixmap::new(w.max(1), h.max(1)).unwrap();
     let (wf, hf) = (w as f32, h as f32);
-    fill_rect(&mut pm, 0.0, 0.0, wf, hf, palette[0], 1.0);
+    let Some(&bg) = palette.first() else { return to_png(&pm) };
+    fill_rect(&mut pm, 0.0, 0.0, wf, hf, bg, 1.0);
+    // a one-colour palette draws the triangles in that colour too
+    let shades = if palette.len() > 1 { &palette[1..] } else { palette };
     let tris: [[(f32, f32); 3]; 6] = [
         [(0.0, 0.0), (0.55, 0.0), (0.0, 0.75)],
         [(0.0, 0.35), (0.42, 1.0), (0.0, 1.0)],
@@ -188,14 +191,17 @@ pub fn geometric_art(w: u32, h: u32, palette: &[Rgb]) -> Vec<u8> {
         pb.line_to(t[1].0 * wf, t[1].1 * hf);
         pb.line_to(t[2].0 * wf, t[2].1 * hf);
         pb.close();
-        fill_path(&mut pm, pb, palette[1 + i % (palette.len() - 1)], 0.92);
+        fill_path(&mut pm, pb, shades[i % shades.len()], 0.92);
     }
     to_png(&pm)
 }
 
 /// Thin multi-colour bar used as a template header accent.
 pub fn color_bar(w: u32, h: u32, palette: &[Rgb]) -> Vec<u8> {
-    let mut pm = Pixmap::new(w, h).unwrap();
+    let mut pm = Pixmap::new(w.max(1), h.max(1)).unwrap();
+    if palette.is_empty() {
+        return to_png(&pm);
+    }
     let seg = w as f32 / palette.len() as f32;
     for (i, c) in palette.iter().enumerate() {
         fill_rect(&mut pm, i as f32 * seg, 0.0, seg + 1.0, h as f32, *c, 1.0);
