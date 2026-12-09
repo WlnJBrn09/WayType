@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <title>WayType</title>
+  <path d="M11 4H30L40 14V42a2 2 0 0 1-2 2H11a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z" fill="#5A4FE0"/>
+  <path d="M30 4L40 14H32a2 2 0 0 1-2-2Z" fill="#A9A2F5"/>
+  <polyline points="14.5,20 18.5,34 22.5,24.5 26.5,34 30.5,20" fill="none" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="35.2" y1="17.5" x2="35.2" y2="36.5" stroke="#A9A2F5" stroke-width="2.2" stroke-linecap="round"/>
+</svg>
