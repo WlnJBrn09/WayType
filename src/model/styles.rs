@@ -171,7 +171,7 @@ impl Default for StyleSheet {
                     vert: Some(VertAlign::Baseline),
                 },
                 para: ParaProps {
-                    align: Some(Align::Left),
+                    align: Some(Align::Justify),
                     line_spacing: Some(1.15),
                     space_before: Some(0.0),
                     space_after: Some(0.0),

@@ -16,6 +16,8 @@ pub use styles::*;
 
 /// Object replacement character used for every inline object.
 pub const OBJ: char = '\u{FFFC}';
+/// Default tab stop and the step of Tab / Increase indent, in points (half an inch).
+pub const TAB_STOP: f32 = 36.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, Default)]
 pub struct Rgb(pub u8, pub u8, pub u8);

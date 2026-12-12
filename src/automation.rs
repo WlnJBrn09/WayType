@@ -1,6 +1,6 @@
 //! Debug-build only: drive the UI from a command file for headless testing.
 //! Set `WAYTYPE_AUTOMATION=/path/to/file`; append lines such as
-//! `click 100 200`, `rclick x y`, `dclick x y`, `move x y`, `drag x0 y0 x1 y1`, `scroll dy`.
+//! `click 100 200`, `rclick x y`, `dclick x y`, `move x y`, `drag x0 y0 x1 y1`, `scroll dy`, `type text`.
 //! Each command is consumed once (the file is read from the last offset).
 
 use egui::{pos2, Event, PointerButton, Pos2, RawInput};
@@ -52,6 +52,32 @@ impl Automation {
                         self.queue.push_back(vec![Event::PointerMoved(a + (b - a) * (k as f32 / 8.0))]);
                     }
                     self.queue.push_back(vec![press(b, PointerButton::Primary, false)]);
+                }
+                // `type some words`: the rest of the line as typed text (`\s` for a space)
+                Some("type") => {
+                    let t = line.trim_start().strip_prefix("type").unwrap_or("").trim_start().replace("\\s", " ");
+                    for ch in t.chars() {
+                        self.queue.push_back(vec![Event::Text(ch.to_string())]);
+                    }
+                }
+                // `key Tab`, `key Escape`, `key ctrl+Z`: one key press
+                Some("key") => {
+                    let spec = w.get(1).copied().unwrap_or("");
+                    let mut modifiers = egui::Modifiers::default();
+                    let mut name = spec;
+                    for part in spec.split('+') {
+                        match part {
+                            "ctrl" => modifiers.ctrl = true,
+                            "shift" => modifiers.shift = true,
+                            "alt" => modifiers.alt = true,
+                            p => name = p,
+                        }
+                    }
+                    modifiers.command = modifiers.ctrl;
+                    if let Some(key) = egui::Key::from_name(name) {
+                        self.queue.push_back(vec![Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }]);
+                        self.queue.push_back(vec![Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers }]);
+                    }
                 }
                 Some("scroll") => self.queue.push_back(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -n(1)), modifiers: Default::default(), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel }]),
                 _ => {}

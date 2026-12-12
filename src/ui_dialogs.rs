@@ -21,16 +21,19 @@ fn modal<R>(ctx: &egui::Context, id: &str, title: &str, width: f32, body: impl F
     let mut close = false;
     let mut out = None;
     let shown = egui::Area::new(aid).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+        // the area lays out within last frame's size: let the dialog grow (Preferences
+        // switching to a taller tab, a list getting longer) instead of clipping it there
+        ui.set_max_height(screen.height());
         if let Some(r) = prev {
             shadow(ui.painter(), r, 8.0);
         }
         // small / tiled windows: the dialog shrinks to the window and its body scrolls
         let fit_w = width.min(screen.width() - 16.0).max(200.0);
         let (mx, my) = if fit_w < width { (14i8, 14i8) } else { (24, 20) };
-        egui::Frame::NONE.fill(Color32::WHITE).corner_radius(8).inner_margin(egui::Margin { left: mx, right: mx, top: my, bottom: my }).show(ui, |ui| {
+        egui::Frame::NONE.fill(SURFACE()).corner_radius(8).inner_margin(egui::Margin { left: mx, right: mx, top: my, bottom: my }).show(ui, |ui| {
             ui.set_width(fit_w - 2.0 * mx as f32);
             ui.horizontal(|ui| {
-                label(ui, title, 22.0, TEXT);
+                label(ui, title, 22.0, TEXT());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icon_button(ui, "close", "Close", false, true).clicked() {
                         close = true;
@@ -75,7 +78,7 @@ fn footer(ui: &mut Ui, buttons: &[(&str, bool)]) -> Option<usize> {
 
 fn field(ui: &mut Ui, text: &str, v: &mut String, w: f32) -> egui::Response {
     ui.vertical(|ui| {
-        label(ui, text, 12.0, TEXT3);
+        label(ui, text, 12.0, TEXT3());
         text_field(ui, v, w, "")
     })
     .inner
@@ -93,9 +96,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     for (i, l) in ["Pages", "Pageless"].iter().enumerate() {
                         let sel = (i == 1) == pageless;
                         let (r, resp) = ui.allocate_exact_size(vec2(120.0, 36.0), Sense::click());
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, *l, ui_font_medium(14.0), if sel { ACCENT_DARK } else { TEXT2 });
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, *l, ui_font_medium(14.0), if sel { ACCENT_DARK() } else { TEXT2() });
                         if sel {
-                            ui.painter().rect_filled(Rect::from_min_max(pos2(r.left() + 20.0, r.bottom() - 3.0), pos2(r.right() - 20.0, r.bottom())), 2.0, ACCENT);
+                            ui.painter().rect_filled(Rect::from_min_max(pos2(r.left() + 20.0, r.bottom() - 3.0), pos2(r.right() - 20.0, r.bottom())), 2.0, ACCENT());
                         }
                         if resp.clicked() {
                             pageless = i == 1;
@@ -104,22 +107,22 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 });
                 ui.add_space(14.0);
                 if pageless {
-                    ui.add(egui::Label::new(egui::RichText::new("Pageless removes page breaks. Images and tables can be wider, and headers, footers, page numbers and watermarks are hidden.").font(ui_font(14.0)).color(TEXT2)).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new("Pageless removes page breaks. Images and tables can be wider, and headers, footers, page numbers and watermarks are hidden.").font(ui_font(14.0)).color(TEXT2())).wrap());
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        label(ui, "Background color", 14.0, TEXT2);
+                        label(ui, "Background color", 14.0, TEXT2());
                         color_swatch(app, ui, &mut color, ColorTarget::PageColor);
                     });
                 } else {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            label_medium(ui, "Apply to", 13.0, TEXT);
+                            label_medium(ui, "Apply to", 13.0, TEXT());
                             let names: Vec<String> = ["Whole document", "This section", "This point forward"].iter().map(|s| s.to_string()).collect();
                             if let Some(i) = select(ui, Id::unique("ps_apply"), &names[apply], &names, 230.0) {
                                 apply = i;
                             }
                             ui.add_space(12.0);
-                            label_medium(ui, "Orientation", 13.0, TEXT);
+                            label_medium(ui, "Orientation", 13.0, TEXT());
                             if radio(ui, !landscape, "Portrait").clicked() {
                                 landscape = false;
                             }
@@ -127,20 +130,20 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                 landscape = true;
                             }
                             ui.add_space(12.0);
-                            label_medium(ui, "Paper size", 13.0, TEXT);
+                            label_medium(ui, "Paper size", 13.0, TEXT());
                             let names: Vec<String> = PAPER_SIZES.iter().map(|(n, w, h)| format!("{n} ({} x {})", crate::app::fmt_in(*w), crate::app::fmt_in(*h))).collect();
                             if let Some(i) = select(ui, Id::unique("ps_size"), &names[size], &names, 230.0) {
                                 size = i;
                             }
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
-                                label_medium(ui, "Page color", 13.0, TEXT);
+                                label_medium(ui, "Page color", 13.0, TEXT());
                                 color_swatch(app, ui, &mut color, ColorTarget::PageColor);
                             });
                         });
                         ui.add_space(30.0);
                         ui.vertical(|ui| {
-                            label_medium(ui, "Margins (inches)", 13.0, TEXT);
+                            label_medium(ui, "Margins (inches)", 13.0, TEXT());
                             for (i, n) in ["Top", "Bottom", "Left", "Right"].iter().enumerate() {
                                 field(ui, n, &mut m[i], 120.0);
                             }
@@ -202,7 +205,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         Dialog::PageNumbers { mut header, mut first, mut start, mut cont } => {
             let (res, close) = modal(ctx, "page_numbers", "Page numbers", 400.0, |ui| {
-                label_medium(ui, "Position", 13.0, TEXT);
+                label_medium(ui, "Position", 13.0, TEXT());
                 if radio(ui, header, "Header").clicked() {
                     header = true;
                 }
@@ -211,7 +214,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 checkbox(ui, &mut first, "Show on first page");
                 ui.add_space(10.0);
-                label_medium(ui, "Numbering", 13.0, TEXT);
+                label_medium(ui, "Numbering", 13.0, TEXT());
                 if radio(ui, cont, "Continue from previous section").clicked() {
                     cont = true;
                 }
@@ -234,13 +237,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         Dialog::HfFormat { mut header, footer: mut fo, mut diff_first } => {
             let (res, close) = modal(ctx, "hf_format", "Headers & footers", 420.0, |ui| {
-                label_medium(ui, "Margins (inches)", 13.0, TEXT);
+                label_medium(ui, "Margins (inches)", 13.0, TEXT());
                 ui.horizontal(|ui| {
                     field(ui, "Header", &mut header, 150.0);
                     field(ui, "Footer", &mut fo, 150.0);
                 });
                 ui.add_space(10.0);
-                label_medium(ui, "Layout", 13.0, TEXT);
+                label_medium(ui, "Layout", 13.0, TEXT());
                 checkbox(ui, &mut diff_first, "Different first page");
                 footer(ui, &[("Cancel", false), ("Apply", true)])
             });
@@ -346,7 +349,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let before = (ed.find.query.clone(), ed.find.match_case, ed.find.regex);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        label(ui, "Find", 12.0, TEXT3);
+                        label(ui, "Find", 12.0, TEXT3());
                         let r = text_field(ui, &mut ed.find.query, 300.0, "");
                         if ui.ctx().input(|i| i.key_pressed(Key::Enter)) && r.lost_focus() {
                             ed.find_step(1);
@@ -356,10 +359,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     let n = ed.find.matches.len();
                     let txt = if n == 0 { "0 of 0".into() } else { format!("{} of {}", ed.find.current + 1, n) };
                     ui.add_space(8.0);
-                    label(ui, &txt, 13.0, TEXT3);
+                    label(ui, &txt, 13.0, TEXT3());
                 });
                 ui.add_space(6.0);
-                label(ui, "Replace with", 12.0, TEXT3);
+                label(ui, "Replace with", 12.0, TEXT3());
                 text_field(ui, &mut ed.find.replace, 300.0, "");
                 ui.add_space(8.0);
                 checkbox(ui, &mut ed.find.match_case, "Match case");
@@ -394,7 +397,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     app.ui.toast = toast;
                 }
                 ui.add_space(6.0);
-                if ui.add(egui::Label::new(egui::RichText::new("Done").font(ui_font_medium(14.0)).color(ACCENT_DARK)).sense(Sense::click())).clicked() {
+                if ui.add(egui::Label::new(egui::RichText::new("Done").font(ui_font_medium(14.0)).color(ACCENT_DARK())).sense(Sense::click())).clicked() {
                     close_now = true;
                 }
             });
@@ -410,8 +413,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             let (res, close) = modal(ctx, "word_count", "Word count", 380.0, |ui| {
                 egui::Grid::new("wc_grid").num_columns(2).spacing(vec2(60.0, 10.0)).show(ui, |ui| {
                     for (l, v) in [("Pages", pages), ("Words", w), ("Characters", c), ("Characters excluding spaces", ns)] {
-                        label(ui, l, 14.0, TEXT);
-                        label(ui, &format_thousands(v), 14.0, TEXT);
+                        label(ui, l, 14.0, TEXT());
+                        label(ui, &format_thousands(v), 14.0, TEXT());
                         ui.end_row();
                     }
                 });
@@ -438,11 +441,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         for (i, (n, _)) in secs.iter().enumerate() {
                             let (r, resp) = ui.allocate_exact_size(vec2(196.0, 34.0), Sense::click());
                             if i == section && search.is_empty() {
-                                ui.painter().rect_filled(r, 17.0, ACCENT_SOFT);
+                                ui.painter().rect_filled(r, 17.0, ACCENT_SOFT());
                             } else if resp.hovered() {
-                                ui.painter().rect_filled(r, 17.0, HOVER);
+                                ui.painter().rect_filled(r, 17.0, HOVER());
                             }
-                            ui.painter().text(pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, *n, ui_font(14.0), TEXT);
+                            ui.painter().text(pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, *n, ui_font(14.0), TEXT());
                             if resp.clicked() {
                                 section = i;
                                 search.clear();
@@ -461,13 +464,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             if rows.is_empty() {
                                 continue;
                             }
-                            label_medium(ui, n, 14.0, TEXT);
+                            label_medium(ui, n, 14.0, TEXT());
                             ui.add_space(4.0);
                             for (l, k) in rows {
                                 let (r, _) = ui.allocate_exact_size(vec2(470.0, 30.0), Sense::hover());
-                                ui.painter().text(pos2(r.left(), r.center().y), Align2::LEFT_CENTER, *l, ui_font(14.0), TEXT);
-                                ui.painter().text(pos2(r.right(), r.center().y), Align2::RIGHT_CENTER, *k, ui_font(13.0), TEXT2);
-                                ui.painter().line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, LIGHT_DIVIDER));
+                                ui.painter().text(pos2(r.left(), r.center().y), Align2::LEFT_CENTER, *l, ui_font(14.0), TEXT());
+                                ui.painter().text(pos2(r.right(), r.center().y), Align2::RIGHT_CENTER, *k, ui_font(13.0), TEXT2());
+                                ui.painter().line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, LIGHT_DIVIDER()));
                             }
                             ui.add_space(10.0);
                         }
@@ -504,8 +507,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
                             for c in row {
                                 let (r, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
-                                ui.painter().rect(r, 2.0, if resp.hovered() { ACCENT_SOFTER } else { Color32::WHITE }, Stroke::new(1.0, LIGHT_DIVIDER), StrokeKind::Inside);
-                                ui.painter().text(r.center(), Align2::CENTER_CENTER, c.to_string(), egui::FontId::new(20.0, crate::fonts::FontKey::new("Arimo", false, false).family()), TEXT);
+                                ui.painter().rect(r, 2.0, if resp.hovered() { ACCENT_SOFTER() } else { SURFACE() }, Stroke::new(1.0, LIGHT_DIVIDER()), StrokeKind::Inside);
+                                ui.painter().text(r.center(), Align2::CENTER_CENTER, c.to_string(), egui::FontId::new(20.0, crate::fonts::FontKey::new("Arimo", false, false).family()), TEXT());
                                 tooltip_gc(ui, &resp);
                                 tooltip(ui, &resp, &format!("U+{:04X}", *c as u32));
                                 if resp.clicked() {
@@ -546,17 +549,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         Dialog::TableProps { mut border_color, mut border_w, mut bg, mut valign, mut col_w, mut row_h, mut pad, mut align, mut pin } => {
             let (res, close) = modal(ctx, "table_props", "Table properties", 520.0, |ui| {
                 egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
-                    label_medium(ui, "Rows", 14.0, TEXT);
+                    label_medium(ui, "Rows", 14.0, TEXT());
                     field(ui, "Minimum row height (inches)", &mut row_h, 200.0);
                     checkbox(ui, &mut pin, "Pin header row");
                     ui.add_space(10.0);
-                    label_medium(ui, "Columns", 14.0, TEXT);
+                    label_medium(ui, "Columns", 14.0, TEXT());
                     field(ui, "Column width (inches)", &mut col_w, 200.0);
                     ui.add_space(10.0);
-                    label_medium(ui, "Alignment", 14.0, TEXT);
+                    label_medium(ui, "Alignment", 14.0, TEXT());
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            label(ui, "Cell vertical alignment", 12.0, TEXT3);
+                            label(ui, "Cell vertical alignment", 12.0, TEXT3());
                             let opts = [VAlign::Top, VAlign::Middle, VAlign::Bottom];
                             let names: Vec<String> = ["Top", "Middle", "Bottom"].iter().map(|s| s.to_string()).collect();
                             let cur = opts.iter().position(|o| *o == valign).unwrap_or(0);
@@ -565,7 +568,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             }
                         });
                         ui.vertical(|ui| {
-                            label(ui, "Table alignment", 12.0, TEXT3);
+                            label(ui, "Table alignment", 12.0, TEXT3());
                             let opts = [Align::Left, Align::Center, Align::Right];
                             let names: Vec<String> = ["Left", "Center", "Right"].iter().map(|s| s.to_string()).collect();
                             let cur = opts.iter().position(|o| *o == align).unwrap_or(0);
@@ -575,22 +578,22 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         });
                     });
                     ui.add_space(10.0);
-                    label_medium(ui, "Color", 14.0, TEXT);
+                    label_medium(ui, "Color", 14.0, TEXT());
                     ui.horizontal(|ui| {
-                        label(ui, "Table border", 13.0, TEXT2);
+                        label(ui, "Table border", 13.0, TEXT2());
                         color_swatch(app, ui, &mut border_color, ColorTarget::Border);
                         text_field(ui, &mut border_w, 60.0, "pt");
-                        label(ui, "pt", 13.0, TEXT3);
+                        label(ui, "pt", 13.0, TEXT3());
                     });
                     ui.horizontal(|ui| {
-                        label(ui, "Cell background color", 13.0, TEXT2);
+                        label(ui, "Cell background color", 13.0, TEXT2());
                         let mut c = bg.unwrap_or(Rgb::WHITE);
                         if color_swatch(app, ui, &mut c, ColorTarget::CellBg) {
                             bg = if c == Rgb::WHITE { None } else { Some(c) };
                         }
                     });
                     ui.add_space(10.0);
-                    label_medium(ui, "Cell padding", 14.0, TEXT);
+                    label_medium(ui, "Cell padding", 14.0, TEXT());
                     field(ui, "Padding (inches)", &mut pad, 200.0);
                 });
                 footer(ui, &[("Cancel", false), ("OK", true)])
@@ -656,19 +659,19 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.horizontal_top(|ui| {
                     // preview
                     let (pr, _) = ui.allocate_exact_size(vec2(460.0, 520.0), Sense::hover());
-                    ui.painter().rect_filled(pr, 4.0, Color32::from_gray(240));
+                    ui.painter().rect_filled(pr, 4.0, themed(Color32::from_gray(240), Color32::from_rgb(0x2E, 0x2E, 0x36)));
                     print_preview(app, ui, pr, ctx);
                     ui.add_space(20.0);
                     ui.vertical(|ui| {
                         ui.set_width(300.0);
-                        label_medium(ui, "Destination", 13.0, TEXT);
+                        label_medium(ui, "Destination", 13.0, TEXT());
                         let mut names = vec!["Save as PDF".to_string()];
                         names.extend(printers.iter().cloned());
                         if let Some(i) = select(ui, Id::unique("pr_dest"), &names[dest.min(names.len() - 1)], &names, 290.0) {
                             dest = i;
                         }
                         ui.add_space(12.0);
-                        label_medium(ui, "Pages", 13.0, TEXT);
+                        label_medium(ui, "Pages", 13.0, TEXT());
                         if radio(ui, range == 0, &format!("All ({pages})")).clicked() {
                             range = 0;
                         }
@@ -682,7 +685,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         });
                         ui.add_space(12.0);
                         if dest > 0 {
-                            label_medium(ui, "Scale", 13.0, TEXT);
+                            label_medium(ui, "Scale", 13.0, TEXT());
                             ui.add(egui::Slider::new(&mut scale, 0.5..=1.5).show_value(true));
                         }
                         ui.add_space(30.0);
@@ -719,7 +722,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         if !seen.insert(cat) {
                             continue;
                         }
-                        label_medium(ui, cat, 15.0, TEXT);
+                        label_medium(ui, cat, 15.0, TEXT());
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(18.0, 18.0);
@@ -747,14 +750,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         Dialog::Preferences { mut tab } => {
             let mut s = app.ui.prefs_draft.take().unwrap_or_else(|| app.settings.clone());
+            let lm_status = app.assist.lm.status();
+            let mut download = false;
             let (res, close) = modal(ctx, "prefs", "Preferences", 560.0, |ui| {
                 ui.horizontal(|ui| {
-                    for (i, l) in ["General", "Substitutions"].iter().enumerate() {
+                    for (i, l) in ["General", "Substitutions", "Writing assistant"].iter().enumerate() {
                         let (r, resp) = ui.allocate_exact_size(vec2(130.0, 36.0), Sense::click());
                         let sel = tab == i;
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, *l, ui_font_medium(14.0), if sel { ACCENT_DARK } else { TEXT2 });
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, *l, ui_font_medium(14.0), if sel { ACCENT_DARK() } else { TEXT2() });
                         if sel {
-                            ui.painter().rect_filled(Rect::from_min_max(pos2(r.left() + 20.0, r.bottom() - 3.0), pos2(r.right() - 20.0, r.bottom())), 2.0, ACCENT);
+                            ui.painter().rect_filled(Rect::from_min_max(pos2(r.left() + 20.0, r.bottom() - 3.0), pos2(r.right() - 20.0, r.bottom())), 2.0, ACCENT());
                         }
                         if resp.clicked() {
                             tab = i;
@@ -772,17 +777,41 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     checkbox(ui, &mut s.spell_underline, "Show spelling suggestions");
                     checkbox(ui, &mut s.word_count_box, "Show word count while typing");
                     checkbox(ui, &mut s.show_ruler, "Show ruler");
+                } else if tab == 2 {
+                    use crate::lm::Status;
+                    label_medium(ui, "LFM2.5-230M language model", 14.0, TEXT());
+                    let (line, color) = match &lm_status {
+                        Status::Ready => ("Ready. It runs on this computer: nothing you type leaves it.".to_string(), SUGGEST),
+                        Status::Loading => ("Loading\u{2026}".to_string(), TEXT2()),
+                        Status::Missing => (format!("Not downloaded yet ({} MB).", crate::lm::MODEL_SIZE / 1_000_000), TEXT2()),
+                        Status::Downloading(n) => (format!("Downloading\u{2026} {}%", n * 100 / crate::lm::MODEL_SIZE.max(1)), TEXT2()),
+                        Status::Failed(e) => (e.clone(), ERROR_RED),
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(line).font(ui_font(13.0)).color(color)).wrap());
+                    if matches!(lm_status, Status::Missing | Status::Failed(_)) {
+                        ui.add_space(6.0);
+                        if pill_button(ui, "Download model", true, true).clicked() {
+                            download = true;
+                        }
+                    }
+                    if matches!(lm_status, Status::Downloading(_) | Status::Loading) {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                    }
+                    ui.add_space(12.0);
+                    checkbox(ui, &mut s.ai_autocorrect, "Automatically correct spelling");
+                    checkbox(ui, &mut s.ai_predict, "Show predictive text (press Tab to accept)");
+                    checkbox(ui, &mut s.ai_grammar, "Show grammar suggestions");
                 } else {
                     checkbox(ui, &mut s.substitutions, "Automatic substitution");
                     ui.add_space(8.0);
                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                         egui::Grid::new("subs").num_columns(2).spacing(vec2(40.0, 6.0)).show(ui, |ui| {
-                            label_medium(ui, "Replace", 13.0, TEXT2);
-                            label_medium(ui, "With", 13.0, TEXT2);
+                            label_medium(ui, "Replace", 13.0, TEXT2());
+                            label_medium(ui, "With", 13.0, TEXT2());
                             ui.end_row();
                             for (a, b) in crate::editor::SUBSTITUTIONS {
-                                label(ui, a, 14.0, TEXT);
-                                label(ui, b, 14.0, TEXT);
+                                label(ui, a, 14.0, TEXT());
+                                label(ui, b, 14.0, TEXT());
                                 ui.end_row();
                             }
                         });
@@ -790,12 +819,18 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 footer(ui, &[("Cancel", false), ("OK", true)])
             });
+            if download {
+                app.assist.lm.download();
+            }
             if close || res == Some(0) {
                 keep = None;
             } else if res == Some(1) {
                 app.ed.author = s.author.clone();
                 app.settings = s;
                 app.settings.save();
+                if app.settings.ai_any() {
+                    app.assist.lm.load();
+                }
                 keep = None;
             } else {
                 keep = Some(Dialog::Preferences { tab });
@@ -804,10 +839,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         Dialog::CustomSpacing { mut line, mut before, mut after } => {
             let (res, close) = modal(ctx, "custom_spacing", "Custom spacing", 400.0, |ui| {
-                label_medium(ui, "Line spacing", 13.0, TEXT);
+                label_medium(ui, "Line spacing", 13.0, TEXT());
                 text_field(ui, &mut line, 120.0, "1.15");
                 ui.add_space(10.0);
-                label_medium(ui, "Paragraph spacing", 13.0, TEXT);
+                label_medium(ui, "Paragraph spacing", 13.0, TEXT());
                 ui.horizontal(|ui| {
                     field(ui, "Before (pt)", &mut before, 140.0);
                     field(ui, "After (pt)", &mut after, 140.0);
@@ -836,13 +871,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         Dialog::IndentOptions { mut left, mut right, mut special, mut by } => {
             let (res, close) = modal(ctx, "indent", "Indentation options", 440.0, |ui| {
-                label_medium(ui, "Indentation (inches)", 13.0, TEXT);
+                label_medium(ui, "Indentation (inches)", 13.0, TEXT());
                 ui.horizontal(|ui| {
                     field(ui, "Left", &mut left, 150.0);
                     field(ui, "Right", &mut right, 150.0);
                 });
                 ui.add_space(8.0);
-                label_medium(ui, "Special indent", 13.0, TEXT);
+                label_medium(ui, "Special indent", 13.0, TEXT());
                 ui.horizontal(|ui| {
                     let names: Vec<String> = ["None", "First line", "Hanging"].iter().map(|s| s.to_string()).collect();
                     if let Some(i) = select(ui, Id::unique("ind_special"), &names[special], &names, 160.0) {
@@ -882,14 +917,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     let (r, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
                     crate::logo::paint(ui.painter(), r);
                     ui.vertical(|ui| {
-                        label(ui, "WayType", 26.0, TEXT);
-                        label(ui, &format!("Version {}", env!("CARGO_PKG_VERSION")), 13.0, TEXT3);
+                        label(ui, "WayType", 26.0, TEXT());
+                        label(ui, &format!("Version {}", env!("CARGO_PKG_VERSION")), 13.0, TEXT3());
                     });
                 });
                 ui.add_space(12.0);
-                ui.add(egui::Label::new(egui::RichText::new("A native word processor. Documents are saved as .docx, and can be exported to PDF, OpenDocument, Markdown and plain text.").font(ui_font(14.0)).color(TEXT2)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new("A native word processor. Documents are saved as .docx, and can be exported to PDF, OpenDocument, Markdown and plain text.").font(ui_font(14.0)).color(TEXT2())).wrap());
                 ui.add_space(10.0);
-                ui.add(egui::Label::new(egui::RichText::new("Fonts: Arimo, Roboto, Open Sans, Lato, STIX Two Text and OpenMono Kinky (SIL Open Font License / Apache 2.0). Icons: Material Symbols (Apache 2.0). Spelling: SCOWL / Hunspell en_US.").font(ui_font(12.0)).color(TEXT3)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new("Fonts: Arimo, Roboto, Open Sans, Lato, STIX Two Text and OpenMono Kinky (SIL Open Font License / Apache 2.0). Icons: Material Symbols (Apache 2.0). Spelling: SCOWL / Hunspell en_US. Writing assistant: LiquidAI LFM2.5-230M (LFM Open License v1.0), run with llama.cpp (MIT).").font(ui_font(12.0)).color(TEXT3())).wrap());
                 footer(ui, &[("OK", true)])
             });
             if close || res.is_some() {
@@ -913,8 +948,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ("Tabs", app.ed.doc.tabs.len().to_string()),
                         ("Words", format_thousands(w)),
                     ] {
-                        label(ui, k, 13.0, TEXT3);
-                        ui.add(egui::Label::new(egui::RichText::new(v).font(ui_font(14.0)).color(TEXT)).wrap());
+                        label(ui, k, 13.0, TEXT3());
+                        ui.add(egui::Label::new(egui::RichText::new(v).font(ui_font(14.0)).color(TEXT())).wrap());
                         ui.end_row();
                     }
                 });
@@ -958,19 +993,19 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 ui.add_space(10.0);
                 let (pr, _) = ui.allocate_exact_size(vec2(552.0, 64.0), Sense::hover());
-                ui.painter().rect(pr, 4.0, Color32::from_gray(248), Stroke::new(1.0, LIGHT_DIVIDER), StrokeKind::Inside);
-                ui.painter().text(pr.center(), Align2::CENTER_CENTER, crate::equation::display_text(&src), egui::FontId::new(22.0, crate::fonts::FontKey::new("STIX Two Text", false, true).family()), TEXT);
+                ui.painter().rect(pr, 4.0, themed(Color32::from_gray(248), Color32::from_rgb(0x1D, 0x1D, 0x23)), Stroke::new(1.0, LIGHT_DIVIDER()), StrokeKind::Inside);
+                ui.painter().text(pr.center(), Align2::CENTER_CENTER, crate::equation::display_text(&src), egui::FontId::new(22.0, crate::fonts::FontKey::new("STIX Two Text", false, true).family()), TEXT());
                 ui.add_space(10.0);
                 for g in crate::equation::GROUPS {
-                    label(ui, g.name, 12.0, TEXT3);
+                    label(ui, g.name, 12.0, TEXT3());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
                         for (sym, cmd) in g.items {
                             let (r, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
                             if resp.hovered() {
-                                ui.painter().rect_filled(r, 4.0, HOVER);
+                                ui.painter().rect_filled(r, 4.0, HOVER());
                             }
-                            ui.painter().text(r.center(), Align2::CENTER_CENTER, *sym, egui::FontId::new(16.0, crate::fonts::FontKey::new("STIX Two Text", false, false).family()), TEXT);
+                            ui.painter().text(r.center(), Align2::CENTER_CENTER, *sym, egui::FontId::new(16.0, crate::fonts::FontKey::new("STIX Two Text", false, false).family()), TEXT());
                             tooltip_gc(ui, &resp);
                             tooltip(ui, &resp, cmd);
                             if resp.clicked() {
@@ -1013,11 +1048,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         Dialog::AltText { mut title, mut desc } => {
             let (res, close) = modal(ctx, "alt_text", "Alt text", 480.0, |ui| {
-                ui.add(egui::Label::new(egui::RichText::new("Alt text is accessed by screen readers for people who might be unable to see the image.").font(ui_font(13.0)).color(TEXT2)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new("Alt text is accessed by screen readers for people who might be unable to see the image.").font(ui_font(13.0)).color(TEXT2())).wrap());
                 ui.add_space(10.0);
                 field(ui, "Title", &mut title, 432.0);
                 ui.add_space(6.0);
-                label(ui, "Description", 12.0, TEXT3);
+                label(ui, "Description", 12.0, TEXT3());
                 ui.add(egui::TextEdit::multiline(&mut desc).desired_width(432.0).desired_rows(4).font(ui_font(14.0)));
                 footer(ui, &[("Cancel", false), ("OK", true)])
             });
@@ -1036,7 +1071,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         Dialog::Borders { mut top, mut bottom, mut left, mut right, mut width, mut color, mut bg, mut pad } => {
             let (res, close) = modal(ctx, "borders", "Borders and shading", 480.0, |ui| {
-                label_medium(ui, "Position", 13.0, TEXT);
+                label_medium(ui, "Position", 13.0, TEXT());
                 ui.horizontal(|ui| {
                     for (v, ic, tip) in [(&mut top, "border_top", "Top"), (&mut bottom, "border_bottom", "Bottom"), (&mut left, "border_left", "Left"), (&mut right, "border_right", "Right")] {
                         if icon_button(ui, ic, tip, *v, true).clicked() {
@@ -1058,10 +1093,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    label(ui, "Border color", 13.0, TEXT2);
+                    label(ui, "Border color", 13.0, TEXT2());
                     color_swatch(app, ui, &mut color, ColorTarget::Border);
                     ui.add_space(20.0);
-                    label(ui, "Background color", 13.0, TEXT2);
+                    label(ui, "Background color", 13.0, TEXT2());
                     let mut c = bg.unwrap_or(Rgb::WHITE);
                     if color_swatch(app, ui, &mut c, ColorTarget::CellBg) {
                         bg = if c == Rgb::WHITE { None } else { Some(c) };
@@ -1107,8 +1142,25 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 keep = Some(Dialog::Rename { text });
             }
         }
-        Dialog::SpellCheck { word, sugg } => {
+        Dialog::SpellCheck { word, sugg, grammar } => {
             let mut next = false;
+            let is_grammar = grammar.is_some();
+            // spelling suggestions in the model's order once it has sorted them
+            let sugg = match &word {
+                Some((a, b, w)) if !is_grammar => {
+                    crate::ai::ask_sorted(app, *a, *b, w, t);
+                    match crate::ai::sorted_for(app, *a, w, t) {
+                        Ok(Some(l)) if !l.is_empty() => l,
+                        Err(()) => {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                            sugg
+                        }
+                        _ => sugg,
+                    }
+                }
+                _ => sugg,
+            };
+            let none_msg = if app.settings.ai_grammar && app.assist.lm.ready() { "No spelling or grammar issues found" } else { "No spelling errors found" };
             let (res, close) = modal(ctx, "spell", "Spelling and grammar", 420.0, |ui| {
                 let mut out = None;
                 match &word {
@@ -1116,22 +1168,22 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ui.horizontal(|ui| {
                             paint_icon(ui, ui.cursor().min + vec2(12.0, 12.0), "check_circle", 22.0, SUGGEST);
                             ui.add_space(30.0);
-                            label(ui, "No spelling errors found", 15.0, TEXT);
+                            label(ui, none_msg, 15.0, TEXT());
                         });
                         out = footer(ui, &[("OK", true)]).map(|_| 100);
                     }
                     Some((_, _, w)) => {
-                        label(ui, "Change", 12.0, TEXT3);
+                        label(ui, if is_grammar { "Grammar: change" } else { "Change" }, 12.0, TEXT3());
                         ui.horizontal(|ui| {
-                            label_medium(ui, w, 16.0, ERROR_RED);
+                            label_medium(ui, w, 16.0, if is_grammar { GRAMMAR_BLUE } else { ERROR_RED });
                         });
                         ui.add_space(6.0);
-                        label(ui, "Suggestions", 12.0, TEXT3);
+                        label(ui, "Suggestions", 12.0, TEXT3());
                         if sugg.is_empty() {
-                            label(ui, "No suggestions", 14.0, TEXT3);
+                            label(ui, "No suggestions", 14.0, TEXT3());
                         }
                         for (i, s) in sugg.iter().enumerate() {
-                            if ui.add(egui::Label::new(egui::RichText::new(s).font(ui_font_medium(15.0)).color(ACCENT_DARK)).sense(Sense::click())).clicked() {
+                            if ui.add(egui::Label::new(egui::RichText::new(s).font(ui_font_medium(15.0)).color(ACCENT_DARK())).sense(Sense::click())).clicked() {
                                 out = Some(i);
                             }
                         }
@@ -1140,7 +1192,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             if pill_button(ui, "Ignore", false, true).clicked() {
                                 out = Some(200);
                             }
-                            if pill_button(ui, "Add to dictionary", false, true).clicked() {
+                            if !is_grammar && pill_button(ui, "Add to dictionary", false, true).clicked() {
                                 out = Some(201);
                             }
                             if !sugg.is_empty() && pill_button(ui, "Accept", true, true).clicked() {
@@ -1161,7 +1213,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         app.ed.type_text(s, t, &prefs);
                     }
                 } else if i == 200 {
-                    app.spell.ignore(&w);
+                    match &grammar {
+                        Some(sentence) => {
+                            app.assist.ignored.insert(sentence.clone());
+                        }
+                        None => app.spell.ignore(&w),
+                    }
                 } else if i == 201 {
                     app.spell.add_word(&w);
                     app.settings.personal_dict.push(w.to_lowercase());
@@ -1178,7 +1235,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         Dialog::ConfirmClose { then } => {
             let title = app.ed.doc.title.clone();
             let (res, close) = modal(ctx, "confirm_close", "Save changes?", 440.0, |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(format!("Do you want to save the changes you made to \u{201C}{title}\u{201D}?")).font(ui_font(14.0)).color(TEXT2)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(format!("Do you want to save the changes you made to \u{201C}{title}\u{201D}?")).font(ui_font(14.0)).color(TEXT2())).wrap());
                 footer(ui, &[("Don't save", false), ("Cancel", false), ("Save", true)])
             });
             if close || res == Some(1) {
@@ -1197,7 +1254,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         Dialog::Message { title, body } => {
             let (res, close) = modal(ctx, "message", &title, 460.0, |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(&body).font(ui_font(14.0)).color(TEXT2)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(&body).font(ui_font(14.0)).color(TEXT2())).wrap());
                 footer(ui, &[("OK", true)])
             });
             if close || res.is_some() {
@@ -1267,10 +1324,10 @@ fn format_thousands(n: usize) -> String {
 /// Colour swatch that opens the colour grid. Returns true when changed.
 fn color_swatch(app: &mut App, ui: &mut Ui, c: &mut Rgb, target: ColorTarget) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(48.0, 30.0), Sense::click());
-    ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, OUTLINE), StrokeKind::Inside);
+    ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, OUTLINE()), StrokeKind::Inside);
     ui.painter().circle_filled(pos2(r.left() + 15.0, r.center().y), 9.0, to_c32(*c));
-    ui.painter().circle_stroke(pos2(r.left() + 15.0, r.center().y), 9.0, Stroke::new(1.0, LIGHT_DIVIDER));
-    paint_icon(ui, pos2(r.right() - 13.0, r.center().y), "arrow_drop_down", 18.0, TEXT2);
+    ui.painter().circle_stroke(pos2(r.left() + 15.0, r.center().y), 9.0, Stroke::new(1.0, LIGHT_DIVIDER()));
+    paint_icon(ui, pos2(r.right() - 13.0, r.center().y), "arrow_drop_down", 18.0, TEXT2());
     let id = Id::unique(("swatch", format!("{target:?}")));
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     if resp.clicked() {
@@ -1377,7 +1434,7 @@ fn print_preview(app: &mut App, ui: &mut Ui, r: Rect, ctx: &egui::Context) {
     let saved_sel = app.ed.sel;
     let saved_img = app.ed.sel_image.take();
     let mut no_spell = |_: &str| false;
-    let mut opts = crate::render::PaintOpts { focused: false, caret_on: false, nonprinting: false, spell: &mut no_spell, hf_mode: false, drag_image: None };
+    let mut opts = crate::render::PaintOpts { focused: false, caret_on: false, nonprinting: false, spell: &mut no_spell, hf_mode: false, drag_image: None, grammar: None, ghost: None };
     // hide selection and find highlights in the preview
     app.ed.sel = Selection::caret(app.ed.sel.head);
     let find = std::mem::take(&mut app.ed.find.matches);
@@ -1451,9 +1508,9 @@ pub fn emoji_popup(app: &mut App, ctx: &egui::Context, pos: Pos2) -> Rect {
                 for (sym, cmd) in g.items {
                     let (r, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
                     if resp.hovered() {
-                        ui.painter().rect_filled(r, 4.0, HOVER);
+                        ui.painter().rect_filled(r, 4.0, HOVER());
                     }
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, *sym, egui::FontId::new(17.0, crate::fonts::FontKey::new("STIX Two Text", false, false).family()), TEXT);
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, *sym, egui::FontId::new(17.0, crate::fonts::FontKey::new("STIX Two Text", false, false).family()), TEXT());
                     tooltip_gc(ui, &resp);
                     tooltip(ui, &resp, cmd);
                     if resp.clicked() {
@@ -1496,7 +1553,7 @@ pub fn emoji_popup(app: &mut App, ctx: &egui::Context, pos: Pos2) -> Rect {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.add_space(14.0);
-            label_medium(ui, EMOJI[cat].1, 12.0, TEXT3);
+            label_medium(ui, EMOJI[cat].1, 12.0, TEXT3());
         });
         egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1513,9 +1570,9 @@ pub fn emoji_popup(app: &mut App, ctx: &egui::Context, pos: Pos2) -> Rect {
                 for e in items {
                     let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
                     if resp.hovered() {
-                        ui.painter().rect_filled(r, 6.0, HOVER);
+                        ui.painter().rect_filled(r, 6.0, HOVER());
                     }
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, &e, egui::FontId::proportional(22.0), TEXT);
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, &e, egui::FontId::proportional(22.0), TEXT());
                     if resp.clicked() {
                         pick = Some(e);
                     }
@@ -1524,7 +1581,7 @@ pub fn emoji_popup(app: &mut App, ctx: &egui::Context, pos: Pos2) -> Rect {
         });
         if tab_emoji {
             ui.add_space(4.0);
-            if ui.add(egui::Label::new(egui::RichText::new("   Remove emoji").font(ui_font_medium(13.0)).color(ACCENT_DARK)).sense(Sense::click())).clicked() {
+            if ui.add(egui::Label::new(egui::RichText::new("   Remove emoji").font(ui_font_medium(13.0)).color(ACCENT_DARK())).sense(Sense::click())).clicked() {
                 pick = Some(String::new());
             }
             ui.add_space(4.0);

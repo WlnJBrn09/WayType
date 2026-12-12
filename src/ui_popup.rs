@@ -1,6 +1,6 @@
 //! Popup surfaces: dropdown frames, menu rows, cascading menus.
 
-use egui::{pos2, vec2, Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Align2, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui};
 
 use crate::actions::{Action, MI};
 use crate::app::App;
@@ -23,7 +23,7 @@ pub fn surface(ctx: &egui::Context, id: Id, pos: Pos2, min_w: f32, add: impl FnO
         }
     }
     let resp = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(p).constrain(false).show(ctx, |ui| {
-        let frame = egui::Frame::NONE.fill(Color32::WHITE).corner_radius(CornerRadius::same(4)).inner_margin(egui::Margin::symmetric(0, 6)).stroke(Stroke::new(1.0, Color32::from_gray(232)));
+        let frame = egui::Frame::NONE.fill(SURFACE()).corner_radius(CornerRadius::same(4)).inner_margin(egui::Margin::symmetric(0, 6)).stroke(Stroke::new(1.0, LIGHT_DIVIDER()));
         if let Some(r) = prev {
             shadow(ui.painter(), r, 4.0);
         }
@@ -49,11 +49,13 @@ pub struct RowOpts<'a> {
 pub fn row(ui: &mut Ui, w: f32, o: RowOpts) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(w, ROW_H), if o.enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
-    if (resp.hovered() && o.enabled) || o.highlight {
-        p.rect_filled(rect, 0.0, HOVER);
+    if o.highlight {
+        p.rect_filled(rect, 0.0, PRESSED());
+    } else if resp.hovered() && o.enabled {
+        p.rect_filled(rect, 0.0, HOVER());
     }
-    let col = if o.enabled { TEXT } else { DISABLED };
-    let icol = if o.enabled { TEXT2 } else { DISABLED };
+    let col = if o.enabled { TEXT() } else { DISABLED() };
+    let icol = if o.enabled { TEXT2() } else { DISABLED() };
     if o.checked == Some(true) {
         paint_icon(ui, pos2(rect.left() + 21.0, rect.center().y), "check", 18.0, icol);
     } else if let Some(i) = o.icon {
@@ -64,7 +66,7 @@ pub fn row(ui: &mut Ui, w: f32, o: RowOpts) -> egui::Response {
         paint_icon(ui, pos2(rect.right() - 20.0, rect.center().y), "arrow_right", 20.0, icol);
     } else if !o.shortcut.is_empty() {
         let sc = o.shortcut.split(' ').next().unwrap_or("");
-        p.text(pos2(rect.right() - 18.0, rect.center().y), Align2::RIGHT_CENTER, sc, ui_font(13.0), if o.enabled { TEXT3 } else { DISABLED });
+        p.text(pos2(rect.right() - 18.0, rect.center().y), Align2::RIGHT_CENTER, sc, ui_font(13.0), if o.enabled { TEXT3() } else { DISABLED() });
     }
     if o.enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
@@ -74,16 +76,16 @@ pub fn row(ui: &mut Ui, w: f32, o: RowOpts) -> egui::Response {
 
 pub fn sep(ui: &mut Ui, w: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(w, 17.0), Sense::hover());
-    ui.painter().line_segment([pos2(rect.left(), rect.center().y), pos2(rect.right(), rect.center().y)], Stroke::new(1.0, LIGHT_DIVIDER));
+    ui.painter().line_segment([pos2(rect.left(), rect.center().y), pos2(rect.right(), rect.center().y)], Stroke::new(1.0, LIGHT_DIVIDER()));
 }
 
 pub fn header(ui: &mut Ui, w: f32, text: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
-    ui.painter().text(pos2(rect.left() + 16.0, rect.center().y), Align2::LEFT_CENTER, text, ui_font_medium(12.0), TEXT3);
+    ui.painter().text(pos2(rect.left() + 16.0, rect.center().y), Align2::LEFT_CENTER, text, ui_font_medium(12.0), TEXT3());
 }
 
 fn text_w(ctx: &egui::Context, s: &str, size: f32) -> f32 {
-    ctx.fonts_mut(|f| f.layout_no_wrap(s.to_string(), ui_font(size), TEXT).size().x)
+    ctx.fonts_mut(|f| f.layout_no_wrap(s.to_string(), ui_font(size), TEXT()).size().x)
 }
 
 fn menu_width(ctx: &egui::Context, items: &[MI], depth: usize) -> f32 {
@@ -204,8 +206,8 @@ pub fn table_grid(app: &mut App, ctx: &egui::Context, pos: Pos2, rects: &mut Vec
                 ui.painter().rect(
                     cr,
                     1.0,
-                    if on { ACCENT_SOFT } else { Color32::WHITE },
-                    Stroke::new(1.0, if on { ACCENT } else { DIVIDER }),
+                    if on { ACCENT_SOFT() } else { SURFACE() },
+                    Stroke::new(1.0, if on { ACCENT() } else { DIVIDER() }),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -214,7 +216,7 @@ pub fn table_grid(app: &mut App, ctx: &egui::Context, pos: Pos2, rects: &mut Vec
             picked = Some((hr + 1, hc + 1));
         }
         let (lr, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
-        ui.painter().text(lr.center(), Align2::CENTER_CENTER, format!("{} x {}", hc + 1, hr + 1), ui_font(13.0), TEXT2);
+        ui.painter().text(lr.center(), Align2::CENTER_CENTER, format!("{} x {}", hc + 1, hr + 1), ui_font(13.0), TEXT2());
     });
     rects.push(r);
     picked

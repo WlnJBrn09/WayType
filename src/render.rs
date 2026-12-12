@@ -172,10 +172,15 @@ pub struct PaintOpts<'a> {
     pub spell: &'a mut dyn FnMut(&str) -> bool,
     pub hf_mode: bool,
     pub drag_image: Option<(Rect, f32)>,
+    /// grammar suggestions to underline
+    pub grammar: Option<&'a crate::ai::Marks>,
+    /// predictive text to show after the caret
+    pub ghost: Option<&'a str>,
 }
 
+/// A document colour as painted on screen (lightness flipped in dark mode).
 pub fn c32(c: Rgb) -> Color32 {
-    Color32::from_rgb(c.0, c.1, c.2)
+    crate::theme::doc_color(Color32::from_rgb(c.0, c.1, c.2))
 }
 
 fn line_sel_range(l: &LineBox, s: &Pos, e: &Pos) -> Option<(usize, usize, bool)> {
@@ -205,8 +210,10 @@ pub fn paint_doc(ui: &egui::Ui, painter: &Painter, ed: &Editor, view: &View, cli
     let ctx = ui.ctx();
     let page_bg = c32(ed.doc.page_color);
     let (sel_s, sel_e) = ed.sel.ordered();
-    let sel_color = if o.focused { SELECTION } else { SELECTION_INACTIVE };
+    let sel_color = if o.focused { SELECTION() } else { SELECTION_INACTIVE };
     // Precompute caret line
+    // the word being typed isn't spell-checked until it's finished
+    let typing = ed.typed_at.filter(|p| ed.sel.is_caret() && *p == ed.sel.head);
     let caret_line = if ed.sel.is_caret() && ed.sel_image.is_none() { layout.line_of(&ed.sel.head, ed.page_hint) } else { None };
 
     for (pi, pg) in layout.pages.iter().enumerate() {
@@ -220,7 +227,7 @@ pub fn paint_doc(ui: &egui::Ui, painter: &Painter, ed: &Editor, view: &View, cli
         // page + shadow
         if !ed.doc.pageless {
             painter.rect_filled(pr.translate(vec2(0.0, 1.0)).expand(1.0), 0.0, Color32::from_black_alpha(14));
-            painter.rect_filled(pr.expand(0.5), 0.0, PAGE_BORDER);
+            painter.rect_filled(pr.expand(0.5), 0.0, PAGE_BORDER());
         }
         painter.rect_filled(pr, 0.0, page_bg);
         let p = painter.with_clip_rect(pr.intersect(clip));
@@ -263,14 +270,14 @@ pub fn paint_doc(ui: &egui::Ui, painter: &Painter, ed: &Editor, view: &View, cli
                 if !open_comments.is_empty() {
                     let active = ed.active_comment.map(|a| open_comments.contains(&a)).unwrap_or(false);
                     let r = Rect::from_min_max(to(f.x, l.y), to(f.x + f.w, l.y + l.h));
-                    p.rect_filled(r, 0.0, if active { COMMENT_HL_ACTIVE } else { COMMENT_HL });
+                    p.rect_filled(r, 0.0, if active { COMMENT_HL_ACTIVE() } else { COMMENT_HL() });
                 }
             }
             for (a, b, cur) in &find_ranges {
                 if a.story == l.story && a.p == l.pidx && b.off > l.start && a.off < l.end.max(l.start + 1) {
                     let x0 = l.x_of(a.off.max(l.start));
                     let x1 = l.x_of(b.off.min(l.end));
-                    p.rect_filled(Rect::from_min_max(to(x0, l.y), to(x1, l.y + l.h)), 0.0, if *cur { FIND_HL_CUR } else { FIND_HL });
+                    p.rect_filled(Rect::from_min_max(to(x0, l.y), to(x1, l.y + l.h)), 0.0, if *cur { FIND_HL_CUR } else { FIND_HL() });
                 }
             }
             if !ed.sel.is_caret() {
@@ -319,7 +326,8 @@ pub fn paint_doc(ui: &egui::Ui, painter: &Painter, ed: &Editor, view: &View, cli
                 paint_frag(&p, ctx, ed, f, l, &to, s, alpha, checked, tex);
                 // spelling
                 if matches!(f.kind, FragKind::Text) && f.link.is_none() && !dim {
-                    paint_spelling(&p, f, l, &to, s, o.spell);
+                    let skip = typing.filter(|t| t.story == l.story && t.p == l.pidx).map(|t| t.off);
+                    paint_spelling(&p, f, l, &to, s, o.spell, skip);
                 }
                 if o.nonprinting {
                     if let FragKind::Space = f.kind {
@@ -327,6 +335,19 @@ pub fn paint_doc(ui: &egui::Ui, painter: &Painter, ed: &Editor, view: &View, cli
                             let cx = f.x + (f.xs[i] + f.xs[i + 1]) / 2.0;
                             p.circle_filled(to(cx, l.baseline - f.asc * 0.3), 1.2 * s.max(0.8), Color32::from_gray(150));
                         }
+                    }
+                }
+            }
+            // grammar
+            if let Some(ms) = o.grammar.and_then(|g| g.get(&(l.story, l.pidx))) {
+                if !dim {
+                    for m in ms {
+                        let (a, b) = (m.a.max(l.start), m.b.min(l.end));
+                        if a >= b {
+                            continue;
+                        }
+                        let size = l.frags.iter().find(|f| a >= f.start && a < f.start + f.n).map(|f| f.size).unwrap_or(11.0);
+                        squiggle(&p, &to, l.x_of(a), l.x_of(b), l.baseline + size * 0.18, s, GRAMMAR_BLUE);
                     }
                 }
             }
@@ -371,7 +392,7 @@ pub fn paint_doc(ui: &egui::Ui, painter: &Painter, ed: &Editor, view: &View, cli
             let st = Stroke::new(1.0, Color32::from_gray(160));
             p.add(Shape::dashed_line(&[to(0.0, hb), to(pg.w, hb)], st, 3.0, 3.0));
             p.add(Shape::dashed_line(&[to(0.0, ft), to(pg.w, ft)], st, 3.0, 3.0));
-            p.rect_filled(Rect::from_min_max(to(0.0, hb + 0.5), to(pg.w, ft - 0.5)), 0.0, Color32::from_white_alpha(70));
+            p.rect_filled(Rect::from_min_max(to(0.0, hb + 0.5), to(pg.w, ft - 0.5)), 0.0, crate::theme::themed(Color32::from_white_alpha(70), Color32::from_black_alpha(70)));
         }
         // caret
         if let Some(li) = caret_line {
@@ -381,7 +402,12 @@ pub fn paint_doc(ui: &egui::Ui, painter: &Painter, ed: &Editor, view: &View, cli
                 let (asc, desc) = caret_metrics(l, ed.sel.head.off);
                 let top = to(x, l.baseline - asc);
                 let bot = to(x, l.baseline + desc);
-                p.line_segment([top, bot], Stroke::new(2.0_f32.max(1.5 * s.min(1.4)), Color32::BLACK));
+                p.line_segment([top, bot], Stroke::new(2.0_f32.max(1.5 * s.min(1.4)), crate::theme::doc_color(Color32::BLACK)));
+            }
+            if l.page == pi && ed.mode != Mode::Viewing {
+                if let Some(text) = o.ghost {
+                    paint_ghost(&p, layout, l, ed.sel.head.off, text, &to, s);
+                }
             }
         }
         // selected image frame
@@ -390,15 +416,15 @@ pub fn paint_doc(ui: &egui::Ui, painter: &Painter, ed: &Editor, view: &View, cli
                 if r.0 == pi {
                     let rr = Rect::from_min_size(to(r.1, r.2), vec2(r.3, r.4) * s);
                     let rr = if let Some((drag, _)) = o.drag_image { drag } else { rr };
-                    p.rect_stroke(rr, 0.0, Stroke::new(1.0, ACCENT), egui::StrokeKind::Middle);
+                    p.rect_stroke(rr, 0.0, Stroke::new(1.0, ACCENT()), egui::StrokeKind::Middle);
                     for h in handle_points(rr) {
-                        p.rect_filled(Rect::from_center_size(h, vec2(8.0, 8.0)), 0.0, ACCENT);
+                        p.rect_filled(Rect::from_center_size(h, vec2(8.0, 8.0)), 0.0, ACCENT());
                         p.rect_stroke(Rect::from_center_size(h, vec2(8.0, 8.0)), 0.0, Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Inside);
                     }
                     // rotate handle
                     let rh = pos2(rr.center().x, rr.top() - 22.0);
-                    p.line_segment([pos2(rr.center().x, rr.top()), rh], Stroke::new(1.0, ACCENT));
-                    p.circle_filled(rh, 5.0, ACCENT);
+                    p.line_segment([pos2(rr.center().x, rr.top()), rh], Stroke::new(1.0, ACCENT()));
+                    p.circle_filled(rh, 5.0, ACCENT());
                 }
             }
         }
@@ -476,7 +502,7 @@ fn paint_frag(p: &Painter, ctx: &egui::Context, ed: &Editor, f: &Frag, l: &LineB
             let galley = p.layout_no_wrap(f.text.clone(), fid, color);
             let asc = galley.rows.first().and_then(|r| r.row.glyphs.first()).map(|g| g.pos.y + r_offset(&galley)).unwrap_or(f.size * s * 0.8);
             let pos = to(f.x + 2.0, base) - vec2(0.0, asc);
-            p.rect_filled(Rect::from_min_max(to(f.x, l.y + 1.0), to(f.x + f.w, l.y + l.h - 1.0)), 2.0, Color32::from_rgba_unmultiplied(232, 232, 246, 140));
+            p.rect_filled(Rect::from_min_max(to(f.x, l.y + 1.0), to(f.x + f.w, l.y + l.h - 1.0)), 2.0, crate::theme::themed(Color32::from_rgba_unmultiplied(232, 232, 246, 140), Color32::from_rgba_unmultiplied(60, 60, 80, 140)));
             p.galley(pos, galley, color);
         }
         FragKind::Check(on) => {
@@ -484,7 +510,7 @@ fn paint_frag(p: &Painter, ctx: &egui::Context, ed: &Editor, f: &Frag, l: &LineB
             let r = Rect::from_min_size(to(f.x, l.baseline - sz * 0.82), vec2(sz, sz) * s);
             p.rect_stroke(r, 2.0 * s, Stroke::new(1.3 * s.max(0.8), color), egui::StrokeKind::Inside);
             if *on {
-                p.rect_filled(r, 2.0 * s, ACCENT);
+                p.rect_filled(r, 2.0 * s, ACCENT());
                 p.text(r.center(), Align2::CENTER_CENTER, icon("check"), FontId::new(sz * s, crate::fonts::icon_family()), Color32::WHITE);
             }
         }
@@ -505,7 +531,7 @@ fn paint_frag(p: &Painter, ctx: &egui::Context, ed: &Editor, f: &Frag, l: &LineB
                 // bookmark ribbon in the left margin
                 let pg = &ed.layout.pages[l.page];
                 let x = pg.left - 18.0;
-                p.text(to(x, l.baseline), Align2::LEFT_BOTTOM, icon("bookmark"), FontId::new(14.0 * s, crate::fonts::icon_filled_family()), LINK);
+                p.text(to(x, l.baseline), Align2::LEFT_BOTTOM, icon("bookmark"), FontId::new(14.0 * s, crate::fonts::icon_filled_family()), LINK());
             }
         }
         _ => {}
@@ -527,7 +553,77 @@ fn r_offset(g: &egui::Galley) -> f32 {
     g.rows.first().map(|r| r.pos.y).unwrap_or(0.0)
 }
 
-fn paint_spelling(p: &Painter, f: &Frag, l: &LineBox, to: &dyn Fn(f32, f32) -> Pos2, s: f32, spell: &mut dyn FnMut(&str) -> bool) {
+/// Wavy underline from x0 to x1 (page space) at y.
+fn squiggle(p: &Painter, to: &dyn Fn(f32, f32) -> Pos2, x0: f32, x1: f32, y: f32, s: f32, color: Color32) {
+    let mut pts = Vec::new();
+    let mut x = x0;
+    let mut up = true;
+    let step = 2.0 / s.max(0.5);
+    while x < x1 {
+        pts.push(to(x, y + if up { 0.0 } else { 1.5 / s.max(0.5) }));
+        x += step;
+        up = !up;
+    }
+    if pts.len() > 1 {
+        p.add(Shape::line(pts, Stroke::new(1.2, color)));
+    }
+}
+
+/// Predictive text in grey after the caret, with a small "Tab" key hint after it. Words
+/// that don't fit go on the next line when nothing is drawn there.
+fn paint_ghost(p: &Painter, layout: &DocLayout, l: &LineBox, off: usize, text: &str, to: &dyn Fn(f32, f32) -> Pos2, s: f32) {
+    let Some(f) = l.frags.iter().rev().find(|f| matches!(f.kind, FragKind::Text | FragKind::Space) && off >= f.start && off <= f.start + f.n) else { return };
+    let x = l.x_of(off);
+    let fid = FontId::new((f.size * s).max(1.0), f.font.family());
+    let color = crate::theme::doc_color(Color32::from_gray(150));
+    let width = |t: &str| p.layout_no_wrap(t.to_string(), fid.clone(), color).size().x;
+    // split into what fits after the caret and what spills onto a second line
+    let avail = (l.area_r - x) * s;
+    let full = (l.area_r - l.area_l) * s;
+    let mut first = text.to_string();
+    while !first.is_empty() && width(&first) > avail {
+        match first.trim_end().rfind(' ') {
+            Some(i) if i > 0 => first.truncate(i),
+            _ => first.clear(),
+        }
+    }
+    let mut rest = text[first.len()..].trim_start().to_string();
+    if !rest.is_empty() {
+        let below = (l.y + l.h, l.y + 2.0 * l.h);
+        let free = !layout.lines.iter().any(|o| o.page == l.page && o.y < below.1 && o.y + o.h > below.0 && o.x < l.area_r && o.x + o.w > l.area_l);
+        while !rest.is_empty() && width(&rest) > full {
+            match rest.trim_end().rfind(' ') {
+                Some(i) if i > 0 => rest.truncate(i),
+                _ => rest.clear(),
+            }
+        }
+        if !free {
+            rest.clear();
+        }
+    }
+    if first.trim().is_empty() && rest.is_empty() {
+        return;
+    }
+    let mut end = to(x, l.baseline);
+    for (t, px, base) in [(first, x, l.baseline + f.shift), (rest, l.area_l, l.baseline + f.shift + l.h)] {
+        if t.trim().is_empty() {
+            continue;
+        }
+        let galley = p.layout_no_wrap(t, fid.clone(), color);
+        let asc = galley.rows.first().and_then(|r| r.row.glyphs.first()).map(|g| g.pos.y + r_offset(&galley)).unwrap_or(f.size * s * 0.8);
+        let pos = to(px, base) - vec2(0.0, asc);
+        end = pos2(pos.x + galley.size().x, to(px, base).y);
+        p.galley(pos, galley, color);
+    }
+    // key hint
+    let hint = p.layout_no_wrap("Tab".to_string(), ui_font(10.0), TEXT2());
+    let hr = Rect::from_min_size(pos2(end.x + 6.0, end.y - hint.size().y - 1.0), hint.size() + vec2(10.0, 2.0));
+    p.rect_stroke(hr, 3.0, Stroke::new(1.0, crate::theme::themed(Color32::from_gray(190), Color32::from_gray(110))), egui::StrokeKind::Inside);
+    p.galley(hr.min + vec2(5.0, 1.0), hint, TEXT2());
+}
+
+/// `skip`: paragraph offset of the caret while typing; the word touching it is left alone.
+fn paint_spelling(p: &Painter, f: &Frag, l: &LineBox, to: &dyn Fn(f32, f32) -> Pos2, s: f32, spell: &mut dyn FnMut(&str) -> bool, skip: Option<usize>) {
     let chars: Vec<char> = f.text.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -537,22 +633,11 @@ fn paint_spelling(p: &Painter, f: &Frag, l: &LineBox, to: &dyn Fn(f32, f32) -> P
                 i += 1;
             }
             let word: String = chars[a..i].iter().collect();
-            if spell(&word) {
+            let in_progress = skip.is_some_and(|c| (f.start + a..=f.start + i).contains(&c));
+            if !in_progress && spell(&word) {
                 let x0 = f.x + f.xs[a];
                 let x1 = f.x + f.xs[i.min(f.xs.len() - 1)];
-                let y = l.baseline + f.size * 0.18;
-                let mut pts = Vec::new();
-                let mut x = x0;
-                let mut up = true;
-                let step = 2.0 / s.max(0.5);
-                while x < x1 {
-                    pts.push(to(x, y + if up { 0.0 } else { 1.5 / s.max(0.5) }));
-                    x += step;
-                    up = !up;
-                }
-                if pts.len() > 1 {
-                    p.add(Shape::line(pts, Stroke::new(1.2, ERROR_RED)));
-                }
+                squiggle(p, to, x0, x1, l.baseline + f.size * 0.18, s, ERROR_RED);
             }
         } else {
             i += 1;
