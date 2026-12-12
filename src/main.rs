@@ -21,6 +21,8 @@ mod raster;
 mod render;
 mod settings;
 mod spell;
+mod lm;
+mod ai;
 mod table_ops;
 mod templates;
 mod theme;

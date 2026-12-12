@@ -93,6 +93,20 @@ pub fn show(app: &mut App, ui: &mut Ui, rect: Rect, left_reserved: f32) {
     // ---------------------------------------------------------------- input
     let rev_before = app.ed.rev;
     let sel_before = app.ed.sel;
+    // the small fix menu (double-click, Alt+Down) gives way to typing
+    if app.ui.ctx_fix_only && app.ui.ctx_menu.is_some() {
+        let typing = ctx.input(|i| {
+            i.events.iter().any(|e| match e {
+                Event::Text(_) | Event::Paste(_) => true,
+                Event::Key { key, pressed: true, .. } => !matches!(key, Key::ArrowUp | Key::ArrowDown | Key::Enter | Key::Escape),
+                _ => false,
+            })
+        });
+        if typing {
+            app.ui.ctx_menu = None;
+            app.ui.ctx_grammar = None;
+        }
+    }
     // open dialogs, menus and popups take the keyboard
     if focused && app.ui.dialog.is_none() && app.ui.popup.is_none() && app.ui.ctx_menu.is_none() {
         keyboard(app, &ctx, rect);
@@ -124,9 +138,11 @@ pub fn show(app: &mut App, ui: &mut Ui, rect: Rect, left_reserved: f32) {
         }
     }
 
+    crate::ai::tick(app, &ctx);
+
     // ---------------------------------------------------------------- paint
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, APP_BG);
+    painter.rect_filled(rect, 0.0, APP_BG());
     let caret_on = focused && ((t - app.ed.blink_t) % 1.06) < 0.53;
     if focused {
         let next = 0.53 - ((t - app.ed.blink_t) % 0.53);
@@ -139,9 +155,10 @@ pub fn show(app: &mut App, ui: &mut Ui, rect: Rect, left_reserved: f32) {
     {
         let hf = hf_mode(app);
         let spell_on = app.settings.spell_underline;
-        let App { ed, tex, spell, ui: uis, view, .. } = app;
+        let App { ed, tex, spell, ui: uis, view, assist, .. } = app;
         let mut spell_fn = |w: &str| spell_on && spell.misspelled(w);
-        let mut opts = PaintOpts { focused, caret_on, nonprinting: uis.nonprinting, spell: &mut spell_fn, hf_mode: hf, drag_image };
+        let ghost = if focused { assist.ghost_for(ed) } else { None };
+        let mut opts = PaintOpts { focused, caret_on, nonprinting: uis.nonprinting, spell: &mut spell_fn, hf_mode: hf, drag_image, grammar: Some(&assist.marks), ghost };
         render::paint_doc(ui, &painter, ed, view, rect, tex, &mut opts);
     }
     if !app.spell.ready() && app.settings.spell_underline {
@@ -251,6 +268,7 @@ fn keyboard(app: &mut App, ctx: &egui::Context, rect: Rect) {
                     app.ed.sel_image = None;
                 }
                 app.ed.type_text(&s, t, &prefs);
+                crate::ai::on_typed(app, &s);
             }
             Event::Ime(egui::ImeEvent::Commit(s)) => {
                 if !ro && !s.is_empty() {
@@ -276,6 +294,22 @@ fn keyboard(app: &mut App, ctx: &egui::Context, rect: Rect) {
                         break;
                     }
                     continue;
+                }
+                // predictive text: Tab takes it, Escape (below) dismisses it
+                if key == Key::Tab && !ro && m.is_none() && crate::ai::accept_ghost(app, t) {
+                    continue;
+                }
+                if key == Key::Escape && app.assist.ghost_for(&app.ed).is_some() {
+                    app.assist.dismiss_ghost();
+                    continue;
+                }
+                // Alt+Down on an underlined word opens its correction menu
+                if key == Key::ArrowDown && m.alt && !m.shift && !m.ctrl && !ro && app.ed.sel_image.is_none() {
+                    let h = app.ed.sel.head;
+                    let before = Pos { off: h.off.saturating_sub(1), ..h };
+                    if open_fix_menu(app, &h, true) || (h.off > 0 && open_fix_menu(app, &before, true)) {
+                        break;
+                    }
                 }
                 let ed = &mut app.ed;
                 let word = m.ctrl || m.alt;
@@ -508,6 +542,8 @@ fn mouse(app: &mut App, ui: &mut Ui, resp: &egui::Response, rect: Rect) {
             2 => {
                 let (a, b) = app.ed.word_at(&pp);
                 app.ed.sel = Selection { anchor: a, head: b };
+                // on an underlined word, offer the fix right away
+                open_fix_menu(app, &pp, false);
             }
             _ => {
                 let len = app.ed.para(&pp).map(|p| p.len()).unwrap_or(0);
@@ -669,6 +705,7 @@ fn mouse(app: &mut App, ui: &mut Ui, resp: &egui::Response, rect: Rect) {
         if let Some(p) = resp.interact_pointer_pos() {
             let hit = hit_test(&app.ed, &app.view, p, hf);
             let mut spell = None;
+            app.ui.ctx_grammar = None;
             if let Some(h) = &hit {
                 if let Some(ip) = h.image {
                     app.ed.sel_image = Some(ip);
@@ -679,20 +716,50 @@ fn mouse(app: &mut App, ui: &mut Ui, resp: &egui::Response, rect: Rect) {
                         app.ed.sel = Selection::caret(pp);
                         app.ed.sel_image = None;
                     }
-                    let (a, b) = app.ed.word_at(&pp);
-                    if a != b {
-                        let w = range_text(app.ed.blocks(a.story), a, b);
-                        let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'').to_string();
-                        if !w.is_empty() && app.settings.spell_underline && app.spell.misspelled(&w) {
-                            spell = Some((a, b, w));
-                        }
-                    }
+                    let (s, g) = fix_at(app, &pp);
+                    spell = s;
+                    app.ui.ctx_grammar = g;
                 }
             }
             app.ui.ctx_menu = Some((p, spell));
+            app.ui.ctx_fix_only = false;
+            app.ui.ctx_key = None;
             app.ui.popup_opened_frame = app.ui.frame;
         }
     }
+}
+
+/// The spelling or grammar issue under a position: a misspelled word (start,
+/// end, word), else a grammar mark. Spelling wins when both apply.
+fn fix_at(app: &mut App, pp: &Pos) -> (Option<(Pos, Pos, String)>, Option<(Pos, crate::ai::Mark)>) {
+    let (a, b) = app.ed.word_at(pp);
+    if a != b && app.settings.spell_underline {
+        let w = range_text(app.ed.blocks(a.story), a, b);
+        let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'').to_string();
+        if !w.is_empty() && app.spell.misspelled(&w) {
+            return (Some((a, b, w)), None);
+        }
+    }
+    (None, app.assist.mark_at(pp).cloned().map(|m| (*pp, m)))
+}
+
+/// Open the correction menu under the underlined word at `pp`, if there is
+/// one. `keyboard` highlights the first fix so Enter takes it.
+fn open_fix_menu(app: &mut App, pp: &Pos, keyboard: bool) -> bool {
+    let (spell, grammar) = fix_at(app, pp);
+    if spell.is_none() && grammar.is_none() {
+        return false;
+    }
+    let start = spell.as_ref().map(|s| s.0).or(grammar.as_ref().map(|g| Pos { off: g.1.a, ..*pp })).unwrap_or(*pp);
+    let at = render::pos_rect(&app.ed, &app.view, &start).map(|r| r.left_bottom() + vec2(0.0, 2.0));
+    let Some(at) = at else { return false };
+    app.ui.ctx_menu = Some((at, spell));
+    app.ui.ctx_grammar = grammar;
+    app.ui.ctx_fix_only = true;
+    app.ui.ctx_key = keyboard.then_some(0);
+    app.ui.popup_opened_frame = app.ui.frame;
+    app.ui.drag = Drag::None;
+    true
 }
 
 // ------------------------------------------------------------------ scrollbar
@@ -723,7 +790,7 @@ fn scrollbar(app: &mut App, ui: &mut Ui, rect: Rect, _left: f32) {
         let txt = format!("{} of {}", pi + 1, app.ed.layout.pages.len());
         let g = ui.painter().layout_no_wrap(txt, ui_font_medium(13.0), Color32::WHITE);
         let r = Rect::from_min_size(pos2(track.left() - g.size().x - 28.0, thumb.center().y - 14.0), g.size() + vec2(20.0, 12.0));
-        ui.painter().rect_filled(r, 4.0, TOOLTIP_BG);
+        ui.painter().rect_filled(r, 4.0, TOOLTIP_BG());
         ui.painter().galley(r.min + vec2(10.0, 6.0), g, Color32::WHITE);
     }
 }
@@ -759,10 +826,10 @@ fn hf_bar(app: &mut App, ui: &mut Ui, rect: Rect) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let ui = &mut child;
     ui.spacing_mut().item_spacing = vec2(12.0, 0.0);
-    let g = ui.painter().layout_no_wrap(label.to_string(), ui_font(12.0), TEXT2);
+    let g = ui.painter().layout_no_wrap(label.to_string(), ui_font(12.0), TEXT2());
     let (lr, _) = ui.allocate_exact_size(g.size() + vec2(12.0, 6.0), Sense::hover());
-    ui.painter().rect_filled(lr, 3.0, Color32::from_gray(240));
-    ui.painter().galley(lr.min + vec2(6.0, 3.0), g, TEXT2);
+    ui.painter().rect_filled(lr, 3.0, themed(Color32::from_gray(240), Color32::from_rgb(0x2E, 0x2E, 0x36)));
+    ui.painter().galley(lr.min + vec2(6.0, 3.0), g, TEXT2());
     // `section` owns the header/footer being edited (it may be inherited through "Link to
     // previous"); the page's own section is the one these options belong to.
     let owner = section as usize;
@@ -788,10 +855,10 @@ fn hf_bar(app: &mut App, ui: &mut Ui, rect: Rect) {
             app.ed.changed();
         }
     }
-    if ui.add(egui::Label::new(egui::RichText::new("Options").font(ui_font_medium(13.0)).color(ACCENT_DARK)).sense(Sense::click())).clicked() {
+    if ui.add(egui::Label::new(egui::RichText::new("Options").font(ui_font_medium(13.0)).color(ACCENT_DARK())).sense(Sense::click())).clicked() {
         app.run(&ctx, Action::HeaderFooterOptions);
     }
-    if ui.add(egui::Label::new(egui::RichText::new(if header { "Remove header" } else { "Remove footer" }).font(ui_font_medium(13.0)).color(ACCENT_DARK)).sense(Sense::click())).clicked() && !ro {
+    if ui.add(egui::Label::new(egui::RichText::new(if header { "Remove header" } else { "Remove footer" }).font(ui_font_medium(13.0)).color(ACCENT_DARK())).sense(Sense::click())).clicked() && !ro {
         app.ed.begin(EditKind::Other, t);
         *app.ed.tab_mut().section_mut(owner).hf_mut(header, kind) = None;
         let first = first_para(&app.ed.tab().blocks).unwrap_or(PIdx::top(0));
@@ -880,7 +947,7 @@ fn margin(app: &mut App, ui: &mut Ui, rect: Rect) {
         if active {
             shadow(&painter, r, 8.0);
         }
-        painter.rect(r, 8.0, if active { Color32::WHITE } else { Color32::from_rgb(0xF6, 0xF7, 0xFC) }, Stroke::new(1.0, if active { Color32::TRANSPARENT } else { LIGHT_DIVIDER }), StrokeKind::Inside);
+        painter.rect(r, 8.0, if active { SURFACE() } else { SURFACE_DIM() }, Stroke::new(1.0, if active { Color32::TRANSPARENT } else { LIGHT_DIVIDER() }), StrokeKind::Inside);
         let inner = r.shrink(12.0);
         let mut ci = child.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
         match c.kind {
@@ -928,11 +995,11 @@ fn new_comment_card(app: &mut App, ui: &mut Ui, t: f64) {
     let author = app.settings.author.clone();
     ui.horizontal(|ui| {
         avatar(ui, &author, 32.0);
-        label_medium(ui, &author, 14.0, TEXT);
+        label_medium(ui, &author, 14.0, TEXT());
     });
     ui.add_space(8.0);
     let Some((mut text, _)) = app.ui.new_comment.clone() else { return };
-    let resp = ui.add(egui::TextEdit::multiline(&mut text).hint_text(egui::RichText::new("Comment or add others with @").font(ui_font(14.0)).color(TEXT3)).desired_width(CARD_W - 24.0).desired_rows(1).font(ui_font(14.0)).id(Id::unique("new_comment")));
+    let resp = ui.add(egui::TextEdit::multiline(&mut text).hint_text(egui::RichText::new("Comment or add others with @").font(ui_font(14.0)).color(TEXT3())).desired_width(CARD_W - 24.0).desired_rows(1).font(ui_font(14.0)).id(Id::unique("new_comment")));
     if !resp.has_focus() && app.ui.frame < app.ui.popup_opened_frame + 3 {
         resp.request_focus();
     }
@@ -974,8 +1041,8 @@ fn comment_card(app: &mut App, ui: &mut Ui, id: u32, active: bool, t: f64) {
     ui.horizontal(|ui| {
         avatar(ui, &c.author, 32.0);
         ui.vertical(|ui| {
-            label_medium(ui, &c.author, 14.0, TEXT);
-            label(ui, &nice_date(&c.date), 12.0, TEXT3);
+            label_medium(ui, &c.author, 14.0, TEXT());
+            label(ui, &nice_date(&c.date), 12.0, TEXT3());
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icon_button(ui, "more_vert", "More options", false, !app.ed.readonly()).clicked() {
@@ -1007,23 +1074,23 @@ fn comment_card(app: &mut App, ui: &mut Ui, id: u32, active: bool, t: f64) {
             }
         });
     } else {
-        ui.add(egui::Label::new(egui::RichText::new(&c.text).font(ui_font(14.0)).color(TEXT)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(&c.text).font(ui_font(14.0)).color(TEXT())).wrap());
     }
     for r in &c.replies {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             avatar(ui, &r.author, 28.0);
             ui.vertical(|ui| {
-                label_medium(ui, &r.author, 13.0, TEXT);
-                label(ui, &nice_date(&r.date), 11.0, TEXT3);
+                label_medium(ui, &r.author, 13.0, TEXT());
+                label(ui, &nice_date(&r.date), 11.0, TEXT3());
             });
         });
-        ui.add(egui::Label::new(egui::RichText::new(&r.text).font(ui_font(14.0)).color(TEXT)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(&r.text).font(ui_font(14.0)).color(TEXT())).wrap());
     }
     if active && !app.ed.readonly() {
         ui.add_space(8.0);
         let mut txt = app.ui.reply_text.get(&id).cloned().unwrap_or_default();
-        let resp = ui.add(egui::TextEdit::singleline(&mut txt).hint_text(egui::RichText::new("Reply or add others with @").font(ui_font(14.0)).color(TEXT3)).desired_width(CARD_W - 24.0).font(ui_font(14.0)));
+        let resp = ui.add(egui::TextEdit::singleline(&mut txt).hint_text(egui::RichText::new("Reply or add others with @").font(ui_font(14.0)).color(TEXT3())).desired_width(CARD_W - 24.0).font(ui_font(14.0)));
         if resp.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)) && !txt.trim().is_empty() {
             app.ed.begin(EditKind::Other, t);
             let author = app.settings.author.clone();
@@ -1059,8 +1126,8 @@ fn revision_card(app: &mut App, ui: &mut Ui, id: u32, t: f64, revs: &[(Revision,
     ui.horizontal(|ui| {
         avatar(ui, &rv.author, 32.0);
         ui.vertical(|ui| {
-            label_medium(ui, &rv.author, 14.0, TEXT);
-            label(ui, &nice_date(&rv.date), 12.0, TEXT3);
+            label_medium(ui, &rv.author, 14.0, TEXT());
+            label(ui, &nice_date(&rv.date), 12.0, TEXT3());
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let ro = app.ed.mode == Mode::Viewing;
@@ -1076,7 +1143,7 @@ fn revision_card(app: &mut App, ui: &mut Ui, id: u32, t: f64, revs: &[(Revision,
     let verb = if rv.kind == RevKind::Insert { "Add:" } else { "Delete:" };
     let short: String = text.chars().take(60).collect();
     ui.horizontal_wrapped(|ui| {
-        label_medium(ui, verb, 14.0, TEXT);
+        label_medium(ui, verb, 14.0, TEXT());
         ui.add(egui::Label::new(egui::RichText::new(format!("\u{201C}{}{}\u{201D}", short.replace(OBJ, "\u{25A1}"), if text.chars().count() > 60 { "\u{2026}" } else { "" })).font(ui_font(14.0)).color(SUGGEST)).wrap());
     });
     if let Some(a) = accept {
@@ -1107,7 +1174,7 @@ fn empty_doc_chips(app: &mut App, ui: &mut Ui, clip: Rect) {
         return;
     }
     let pr = app.view.page_rect(&app.ed.layout, 0);
-    let widths: Vec<f32> = items.iter().map(|(l, _)| ctx.fonts_mut(|f| f.layout_no_wrap(l.to_string(), font.clone(), TEXT2).size().x) + 52.0).collect();
+    let widths: Vec<f32> = items.iter().map(|(l, _)| ctx.fonts_mut(|f| f.layout_no_wrap(l.to_string(), font.clone(), TEXT2()).size().x) + 52.0).collect();
     let total = widths.iter().sum::<f32>() + 10.0 * (items.len() - 1) as f32;
     let mut x = (pr.center().x - total / 2.0).max(pr.left() + 8.0);
     let cy = cr.center().y;
@@ -1119,9 +1186,9 @@ fn empty_doc_chips(app: &mut App, ui: &mut Ui, clip: Rect) {
         }
         let resp = ui.interact(r, Id::unique(("empty_chip", k)), Sense::click());
         app.ui.canvas_overlays.push(r);
-        painter.rect_filled(r, CornerRadius::same(14), if resp.hovered() { Color32::from_rgb(0xE3, 0xE5, 0xE8) } else { Color32::from_rgb(0xF1, 0xF3, 0xF4) });
-        paint_icon(ui, pos2(r.left() + 21.0, cy), icon_name, 20.0, TEXT2);
-        painter.text(pos2(r.left() + 40.0, cy), Align2::LEFT_CENTER, *label, font.clone(), TEXT2);
+        painter.rect_filled(r, CornerRadius::same(14), if resp.hovered() { themed(Color32::from_rgb(0xE3, 0xE5, 0xE8), Color32::from_rgb(0x3A, 0x3A, 0x44)) } else { themed(Color32::from_rgb(0xF1, 0xF3, 0xF4), Color32::from_rgb(0x2E, 0x2E, 0x36)) });
+        paint_icon(ui, pos2(r.left() + 21.0, cy), icon_name, 20.0, TEXT2());
+        painter.text(pos2(r.left() + 40.0, cy), Align2::LEFT_CENTER, *label, font.clone(), TEXT2());
         if resp.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -1162,7 +1229,7 @@ fn selection_actions(app: &mut App, ui: &mut Ui, clip: Rect) {
     }
     app.ui.canvas_overlays.push(bar);
     shadow(ui.painter(), bar, 20.0);
-    ui.painter().rect_filled(bar, CornerRadius::same(20), Color32::WHITE);
+    ui.painter().rect_filled(bar, CornerRadius::same(20), SURFACE());
     let mut react_open: bool = ctx.data(|d| d.get_temp(react_id)).unwrap_or(false);
     let btns: [(&str, &str); 3] = [("add_comment", "Add comment (Ctrl+Alt+M)"), ("add_reaction", "Add emoji reaction"), ("rate_review", "Suggest edits")];
     for (k, (icon_name, tip)) in btns.iter().enumerate() {
@@ -1170,9 +1237,9 @@ fn selection_actions(app: &mut App, ui: &mut Ui, clip: Rect) {
         let r = Rect::from_center_size(c, vec2(34.0, 34.0));
         let resp = ui.interact(r, Id::unique(("sel_action", k)), Sense::click());
         if resp.hovered() || (k == 1 && react_open) {
-            ui.painter().circle_filled(c, 17.0, ACCENT_SOFT);
+            ui.painter().circle_filled(c, 17.0, ACCENT_SOFT());
         }
-        paint_icon(ui, c, icon_name, 20.0, ACCENT_DARK);
+        paint_icon(ui, c, icon_name, 20.0, ACCENT_DARK());
         tooltip_gc(ui, &resp);
         tooltip(ui, &resp, tip);
         if resp.clicked() {
@@ -1198,9 +1265,9 @@ fn selection_actions(app: &mut App, ui: &mut Ui, clip: Rect) {
                 for e in REACTIONS {
                     let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
                     if resp.hovered() {
-                        ui.painter().circle_filled(r.center(), 17.0, HOVER);
+                        ui.painter().circle_filled(r.center(), 17.0, HOVER());
                     }
-                    ui.painter().text(r.center(), Align2::CENTER_CENTER, e, ui_font(20.0), TEXT);
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, e, ui_font(20.0), TEXT());
                     if resp.clicked() {
                         picked = Some(e);
                     }
@@ -1247,7 +1314,7 @@ fn image_toolbar(app: &mut App, ui: &mut Ui, clip: Rect) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let painter = child.painter().clone();
     shadow(&painter, br, 6.0);
-    painter.rect_filled(br, 6.0, Color32::WHITE);
+    painter.rect_filled(br, 6.0, SURFACE());
     let ui = &mut child;
     ui.add_space(6.0);
     ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
@@ -1308,10 +1375,10 @@ fn link_card(app: &mut App, ui: &mut Ui) {
     surface(&ctx, Id::unique("link_card"), pos, w, |ui| {
         ui.horizontal(|ui| {
             ui.add_space(14.0);
-            paint_icon(ui, ui.cursor().min + vec2(10.0, 14.0), "public", 18.0, TEXT2);
+            paint_icon(ui, ui.cursor().min + vec2(10.0, 14.0), "public", 18.0, TEXT2());
             ui.add_space(26.0);
             let short: String = url.chars().take(36).collect();
-            let resp = ui.add(egui::Label::new(egui::RichText::new(short).font(ui_font(14.0)).color(LINK).underline()).sense(Sense::click()));
+            let resp = ui.add(egui::Label::new(egui::RichText::new(short).font(ui_font(14.0)).color(LINK()).underline()).sense(Sense::click()));
             if resp.clicked() {
                 action = 1;
             }
@@ -1353,13 +1420,13 @@ fn link_editor(app: &mut App, ui: &mut Ui) {
             ui.add_space(16.0);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    paint_icon(ui, ui.cursor().min + vec2(10.0, 18.0), "text_fields", 18.0, TEXT2);
+                    paint_icon(ui, ui.cursor().min + vec2(10.0, 18.0), "text_fields", 18.0, TEXT2());
                     ui.add_space(28.0);
                     text_field(ui, &mut le.text, w - 80.0, "Text");
                 });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    paint_icon(ui, ui.cursor().min + vec2(10.0, 18.0), "link", 18.0, TEXT2);
+                    paint_icon(ui, ui.cursor().min + vec2(10.0, 18.0), "link", 18.0, TEXT2());
                     ui.add_space(28.0);
                     let resp = text_field(ui, &mut le.url, w - 80.0, "Search or paste a link");
                     if le.focus {
@@ -1376,7 +1443,7 @@ fn link_editor(app: &mut App, ui: &mut Ui) {
                 let marks = app.ed.bookmarks();
                 if !heads.is_empty() || !marks.is_empty() {
                     ui.add_space(6.0);
-                    label_medium(ui, "Headings and bookmarks", 12.0, TEXT3);
+                    label_medium(ui, "Headings and bookmarks", 12.0, TEXT3());
                     let mut shown = 0;
                     for (id, _, text, _) in heads.iter() {
                         if shown >= 5 || (!q.is_empty() && !text.to_lowercase().contains(&q)) {
@@ -1440,11 +1507,11 @@ fn find_bar(app: &mut App, ui: &mut Ui, rect: Rect) {
     app.ui.canvas_overlays.push(r);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     shadow(child.painter(), r, 8.0);
-    child.painter().rect_filled(r, 8.0, Color32::WHITE);
+    child.painter().rect_filled(r, 8.0, SURFACE());
     let ui = &mut child;
     let id = Id::unique("find_box");
     let before = app.ed.find.query.clone();
-    let resp = ui.add_sized(vec2(190.0, 30.0), egui::TextEdit::singleline(&mut app.ed.find.query).id(id).hint_text(egui::RichText::new("Find in document").font(ui_font(14.0)).color(TEXT3)).font(ui_font(14.0)).frame(egui::Frame::NONE));
+    let resp = ui.add_sized(vec2(190.0, 30.0), egui::TextEdit::singleline(&mut app.ed.find.query).id(id).hint_text(egui::RichText::new("Find in document").font(ui_font(14.0)).color(TEXT3())).font(ui_font(14.0)).frame(egui::Frame::NONE));
     if app.ed.find.query != before {
         app.ed.run_find();
         if !app.ed.find.matches.is_empty() {
@@ -1453,7 +1520,7 @@ fn find_bar(app: &mut App, ui: &mut Ui, rect: Rect) {
     }
     let n = app.ed.find.matches.len();
     let txt = if n == 0 { "0 of 0".to_string() } else { format!("{} of {}", app.ed.find.current + 1, n) };
-    label(ui, &txt, 13.0, TEXT3);
+    label(ui, &txt, 13.0, TEXT3());
     if (resp.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter))) || icon_button(ui, "keyboard_arrow_down", "Next", false, n > 0).clicked() {
         let back = ctx.input(|i| i.modifiers.shift);
         app.ed.find_step(if back { -1 } else { 1 });
@@ -1482,14 +1549,14 @@ fn word_count_box(app: &mut App, ui: &mut Ui, rect: Rect) {
     let (tw, _, _) = app.ed.word_count(false);
     let text = if app.ed.sel.is_caret() { format!("{tw} words") } else { format!("{w} of {tw} words") };
     let _ = c;
-    let g = ui.painter().layout_no_wrap(text, ui_font_medium(13.0), TEXT);
+    let g = ui.painter().layout_no_wrap(text, ui_font_medium(13.0), TEXT());
     let r = Rect::from_min_size(pos2(rect.left() + 24.0, rect.bottom() - 52.0), g.size() + vec2(40.0, 20.0));
     let resp = ui.interact(r, Id::unique("wc_box"), Sense::click());
     app.ui.canvas_overlays.push(r);
     shadow(ui.painter(), r, 6.0);
-    ui.painter().rect_filled(r, 6.0, Color32::WHITE);
-    ui.painter().galley(r.min + vec2(14.0, 10.0), g, TEXT);
-    paint_icon(ui, pos2(r.right() - 14.0, r.center().y), "arrow_drop_down", 18.0, TEXT2);
+    ui.painter().rect_filled(r, 6.0, SURFACE());
+    ui.painter().galley(r.min + vec2(14.0, 10.0), g, TEXT());
+    paint_icon(ui, pos2(r.right() - 14.0, r.center().y), "arrow_drop_down", 18.0, TEXT2());
     if resp.clicked() {
         app.ui.dialog = Some(Dialog::WordCount);
     }
@@ -1499,6 +1566,9 @@ fn word_count_box(app: &mut App, ui: &mut Ui, rect: Rect) {
 
 fn context_menu(app: &mut App, ctx: &egui::Context) {
     let Some((pos, spell)) = app.ui.ctx_menu.clone() else { return };
+    let grammar = app.ui.ctx_grammar.clone();
+    let mut grammar_fix = false;
+    let mut grammar_ignore = false;
     let w = 300.0;
     let mut picked: Option<Action> = None;
     let mut replace: Option<String> = None;
@@ -1509,6 +1579,50 @@ fn context_menu(app: &mut App, ctx: &egui::Context) {
     let on_image = app.ed.sel_image.is_some();
     let link = app.ed.caret_link();
     let has_sel = !app.ed.sel.is_caret() || on_image;
+    let fix_only = app.ui.ctx_fix_only;
+    // keyboard: Up/Down walk the fix rows, Enter takes one
+    // spelling suggestions in the model's order (it takes a moment: the menu waits
+    // for it rather than jump around), else the dictionary's
+    let sugg: Vec<String> = match &spell {
+        Some((a, b, word)) => {
+            crate::ai::ask_sorted(app, *a, *b, word, t);
+            match crate::ai::sorted_for(app, *a, word, t) {
+                Ok(Some(l)) if !l.is_empty() => l.into_iter().take(5).collect(),
+                Ok(_) => app.spell.suggest(word).into_iter().take(5).collect(),
+                Err(()) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                    return;
+                }
+            }
+        }
+        None => Vec::new(),
+    };
+    let n_fix = spell.as_ref().map(|_| sugg.len() + 2).unwrap_or(0) + grammar.as_ref().map(|_| 2).unwrap_or(0);
+    // (not on the frame it opened: the Alt+Down that opened it is still queued)
+    let fresh = app.ui.frame <= app.ui.popup_opened_frame;
+    let (up, down, enter) = if fresh { (false, false, false) } else { ctx.input_mut(|i| {
+        (
+            i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+            i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) || i.consume_key(egui::Modifiers::ALT, Key::ArrowDown),
+            i.consume_key(egui::Modifiers::NONE, Key::Enter),
+        )
+    }) };
+    if n_fix > 0 && (up || down) {
+        app.ui.ctx_key = Some(match (app.ui.ctx_key, down) {
+            (None, true) => 0,
+            (None, false) => n_fix - 1,
+            (Some(k), true) => (k + 1) % n_fix,
+            (Some(k), false) => (k + n_fix - 1) % n_fix,
+        });
+    }
+    let key_sel = app.ui.ctx_key.filter(|k| *k < n_fix);
+    let mut k = 0usize;
+    let mut fix_row = |ui: &mut Ui, icon: Option<&'static str>, label: &str| -> bool {
+        let hl = key_sel == Some(k);
+        k += 1;
+        let resp = row(ui, w, RowOpts { icon, label, shortcut: "", checked: None, enabled: true, submenu: false, highlight: hl });
+        resp.clicked() || (hl && enter)
+    };
     let r = surface(ctx, Id::unique("ctx_menu"), pos, w, |ui| {
         let mut item = |ui: &mut Ui, a: Action, label: Option<&str>| {
             let l = label.map(|s| s.to_string()).unwrap_or_else(|| a.label());
@@ -1517,25 +1631,39 @@ fn context_menu(app: &mut App, ctx: &egui::Context) {
                 picked = Some(a);
             }
         };
-        if let Some((_, _, word)) = &spell {
-            let sugg = app.spell.suggest(word);
+        if spell.is_some() {
             if sugg.is_empty() {
                 ui_popup::header(ui, w, "No spelling suggestions");
             }
-            for s in sugg.iter().take(5) {
-                let resp = row(ui, w, RowOpts { icon: None, label: s, shortcut: "", checked: None, enabled: true, submenu: false, highlight: false });
-                if resp.clicked() {
+            for s in &sugg {
+                if fix_row(ui, None, s) {
                     replace = Some(s.clone());
                 }
-                ui.painter().text(pos2(resp.rect.left() + 52.0, resp.rect.center().y), Align2::LEFT_CENTER, "", ui_font_medium(14.0), TEXT);
             }
-            if row(ui, w, RowOpts { icon: Some("library_add"), label: "Add to dictionary", shortcut: "", checked: None, enabled: true, submenu: false, highlight: false }).clicked() {
+            if fix_row(ui, Some("library_add"), "Add to dictionary") {
                 add_word = true;
             }
-            if row(ui, w, RowOpts { icon: Some("block"), label: "Ignore", shortcut: "", checked: None, enabled: true, submenu: false, highlight: false }).clicked() {
+            if fix_row(ui, Some("block"), "Ignore") {
                 ignore = true;
             }
-            ui_popup::sep(ui, w);
+            if !fix_only {
+                ui_popup::sep(ui, w);
+            }
+        }
+        if let Some((_, m)) = &grammar {
+            ui_popup::header(ui, w, "Grammar suggestion");
+            if fix_row(ui, Some("spellcheck"), &m.with) {
+                grammar_fix = true;
+            }
+            if fix_row(ui, Some("block"), "Ignore") {
+                grammar_ignore = true;
+            }
+            if !fix_only {
+                ui_popup::sep(ui, w);
+            }
+        }
+        if fix_only {
+            return;
         }
         item(ui, Action::Cut, None);
         item(ui, Action::Copy, None);
@@ -1595,6 +1723,18 @@ fn context_menu(app: &mut App, ctx: &egui::Context) {
         let prefs = crate::editor::Prefs::default();
         app.ed.type_text(&s, t, &prefs);
         app.ui.ctx_menu = None;
+        ctx.memory_mut(|mm| mm.request_focus(app.canvas_id));
+        return;
+    }
+    if let Some((at, m)) = grammar.filter(|_| grammar_fix || grammar_ignore) {
+        if grammar_fix {
+            crate::ai::apply_mark(app, at, &m, t);
+        } else {
+            app.assist.ignored.insert(m.sentence.clone());
+        }
+        app.ui.ctx_menu = None;
+        app.ui.ctx_grammar = None;
+        ctx.memory_mut(|mm| mm.request_focus(app.canvas_id));
         return;
     }
     if add_word || ignore {
@@ -1608,9 +1748,11 @@ fn context_menu(app: &mut App, ctx: &egui::Context) {
             }
         }
         app.ui.ctx_menu = None;
+        ctx.memory_mut(|mm| mm.request_focus(app.canvas_id));
         return;
     }
     if app.ui.frame > app.ui.popup_opened_frame && (ui_popup::pressed_outside(ctx, &[r], Rect::NOTHING) || ctx.input(|i| i.key_pressed(Key::Escape))) {
         app.ui.ctx_menu = None;
+        ctx.memory_mut(|mm| mm.request_focus(app.canvas_id));
     }
 }

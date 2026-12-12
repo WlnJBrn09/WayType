@@ -1,9 +1,6 @@
 //! Document templates (home screen gallery) and Building blocks (Insert menu).
 
-use tiny_skia::{PathBuilder, Pixmap};
-
 use crate::model::*;
-use crate::raster::*;
 
 type BlockFn = fn(&mut Document) -> Vec<Block>;
 type TemplateFn = fn(&mut Document);
@@ -167,56 +164,6 @@ fn block_decision_log(_doc: &mut Document) -> Vec<Block> {
     ]
 }
 
-// ------------------------------------------------------------ artwork
-
-/// Original geometric artwork (overlapping triangles) used by templates.
-pub fn geometric_art(w: u32, h: u32, palette: &[Rgb]) -> Vec<u8> {
-    let mut pm = Pixmap::new(w.max(1), h.max(1)).unwrap();
-    let (wf, hf) = (w as f32, h as f32);
-    let Some(&bg) = palette.first() else { return to_png(&pm) };
-    fill_rect(&mut pm, 0.0, 0.0, wf, hf, bg, 1.0);
-    // a one-colour palette draws the triangles in that colour too
-    let shades = if palette.len() > 1 { &palette[1..] } else { palette };
-    let tris: [[(f32, f32); 3]; 6] = [
-        [(0.0, 0.0), (0.55, 0.0), (0.0, 0.75)],
-        [(0.0, 0.35), (0.42, 1.0), (0.0, 1.0)],
-        [(0.3, 1.0), (1.0, 0.18), (1.0, 1.0)],
-        [(0.62, 0.0), (1.0, 0.0), (1.0, 0.42)],
-        [(0.18, 0.0), (0.62, 0.0), (0.0, 0.5)],
-        [(0.48, 1.0), (1.0, 0.45), (1.0, 0.62)],
-    ];
-    for (i, t) in tris.iter().enumerate() {
-        let mut pb = PathBuilder::new();
-        pb.move_to(t[0].0 * wf, t[0].1 * hf);
-        pb.line_to(t[1].0 * wf, t[1].1 * hf);
-        pb.line_to(t[2].0 * wf, t[2].1 * hf);
-        pb.close();
-        fill_path(&mut pm, pb, shades[i % shades.len()], 0.92);
-    }
-    to_png(&pm)
-}
-
-/// Thin multi-colour bar used as a template header accent.
-pub fn color_bar(w: u32, h: u32, palette: &[Rgb]) -> Vec<u8> {
-    let mut pm = Pixmap::new(w.max(1), h.max(1)).unwrap();
-    if palette.is_empty() {
-        return to_png(&pm);
-    }
-    let seg = w as f32 / palette.len() as f32;
-    for (i, c) in palette.iter().enumerate() {
-        fill_rect(&mut pm, i as f32 * seg, 0.0, seg + 1.0, h as f32, *c, 1.0);
-    }
-    to_png(&pm)
-}
-
-fn image_block(doc: &mut Document, png: Vec<u8>, width: f32) -> Option<Block> {
-    let (key, w, h) = doc.add_image(png)?;
-    let mut para = Paragraph::new(StyleId::Normal);
-    let obj = ImageObj::new(key, width, width * h as f32 / w.max(1) as f32);
-    para.runs.push(Run::object(Inline::Image(obj), CharProps::default()));
-    Some(Block::Para(para))
-}
-
 // ------------------------------------------------------------ templates
 
 pub struct Template {
@@ -228,18 +175,18 @@ pub struct Template {
 }
 
 pub const TEMPLATES: &[Template] = &[
-    Template { name: "Project proposal", variant: "Tropic", category: "Work", build: t_project_proposal, thumb: [0x7f, 0xd8, 0xc6] },
-    Template { name: "Brochure", variant: "Geometric", category: "Work", build: t_brochure, thumb: [0xd8, 0x1b, 0x60] },
-    Template { name: "Training proposal", variant: "Classic", category: "Work", build: t_training, thumb: [0x20, 0x20, 0x20] },
-    Template { name: "Resume", variant: "Serif", category: "Resumes", build: t_resume_serif, thumb: [0x3c, 0x78, 0xd8] },
-    Template { name: "Resume", variant: "Coral", category: "Resumes", build: t_resume_coral, thumb: [0xff, 0x6f, 0x5e] },
-    Template { name: "Resume", variant: "Swiss", category: "Resumes", build: t_resume_swiss, thumb: [0xf2, 0x5c, 0x3c] },
-    Template { name: "Meeting notes", variant: "Modern", category: "Work", build: t_meeting, thumb: [0x5a, 0x4f, 0xe0] },
-    Template { name: "Newsletter", variant: "Lively", category: "Work", build: t_newsletter, thumb: [0x8e, 0x24, 0xaa] },
-    Template { name: "Business letter", variant: "Spearmint", category: "Letters", build: t_letter, thumb: [0x2b, 0xb3, 0x9a] },
-    Template { name: "Report", variant: "Luxe", category: "Education", build: t_report, thumb: [0x1c, 0x45, 0x87] },
-    Template { name: "Lesson plan", variant: "Playful", category: "Education", build: t_lesson, thumb: [0xf6, 0xb2, 0x6b] },
-    Template { name: "Project tracking", variant: "Plain", category: "Work", build: t_tracking, thumb: [0xe6, 0x91, 0x38] },
+    Template { name: "Project proposal", variant: "Lagoon", category: "Work", build: t_project_proposal, thumb: [0x7f, 0xd8, 0xc6] },
+    Template { name: "Brochure", variant: "Statement", category: "Work", build: t_brochure, thumb: [0xd8, 0x1b, 0x60] },
+    Template { name: "Training proposal", variant: "Formal", category: "Work", build: t_training, thumb: [0x20, 0x20, 0x20] },
+    Template { name: "Resume", variant: "Quill", category: "Resumes", build: t_resume_serif, thumb: [0x3c, 0x78, 0xd8] },
+    Template { name: "Resume", variant: "Ember", category: "Resumes", build: t_resume_coral, thumb: [0xff, 0x6f, 0x5e] },
+    Template { name: "Resume", variant: "Block", category: "Resumes", build: t_resume_swiss, thumb: [0xf2, 0x5c, 0x3c] },
+    Template { name: "Meeting notes", variant: "Indigo", category: "Work", build: t_meeting, thumb: [0x5a, 0x4f, 0xe0] },
+    Template { name: "Newsletter", variant: "Bright", category: "Work", build: t_newsletter, thumb: [0x8e, 0x24, 0xaa] },
+    Template { name: "Business letter", variant: "Evergreen", category: "Letters", build: t_letter, thumb: [0x2b, 0xb3, 0x9a] },
+    Template { name: "Report", variant: "Navy", category: "Education", build: t_report, thumb: [0x1c, 0x45, 0x87] },
+    Template { name: "Lesson plan", variant: "Sunrise", category: "Education", build: t_lesson, thumb: [0xf6, 0xb2, 0x6b] },
+    Template { name: "Project tracking", variant: "Basic", category: "Work", build: t_tracking, thumb: [0xe6, 0x91, 0x38] },
 ];
 
 pub fn build_template(i: usize) -> Document {
@@ -269,7 +216,6 @@ fn heading_style(doc: &mut Document, id: StyleId, font: &str, size: f32, color: 
 const LOREM: &str = "Lorem ipsum dolor sit amet, consectetuer adipiscing elit, sed diam nonummy nibh euismod tincidunt ut laoreet dolore magna aliquam erat volutpat. Ut wisi enim ad minim veniam, quis nostrud exerci tation ullamcorper.";
 
 fn t_project_proposal(doc: &mut Document) {
-    let pal = [Rgb(0xA6, 0xE6, 0xDB), Rgb(0xD9, 0xC5, 0x9A), Rgb(0xF3, 0x6D, 0x3A), Rgb(0x6B, 0x5A, 0x44), Rgb(0x7C, 0xD8, 0xC6), Rgb(0x58, 0x4A, 0x3A), Rgb(0xEE, 0xE4, 0xCC)];
     heading_style(doc, StyleId::Title, "Lato", 30.0, Rgb(0x5A, 0x4A, 0x3A), true);
     heading_style(doc, StyleId::H1, "Lato", 16.0, Rgb(0xF3, 0x6D, 0x3A), true);
     heading_style(doc, StyleId::H2, "Lato", 12.0, Rgb(0x2B, 0x9C, 0x86), false);
@@ -277,12 +223,6 @@ fn t_project_proposal(doc: &mut Document) {
     doc.styles.defs.get_mut(&StyleId::Normal).unwrap().char.color = Some(Rgb(0x66, 0x66, 0x66));
     doc.styles.defs.get_mut(&StyleId::Normal).unwrap().char.size = Some(10.0);
     let mut v = Vec::new();
-    if let Some(b) = image_block(doc, color_bar(1200, 12, &[pal[2], pal[1], pal[4], pal[3]]), 468.0) {
-        v.push(b);
-    }
-    if let Some(b) = image_block(doc, geometric_art(1200, 800, &pal), 468.0) {
-        v.push(b);
-    }
     v.push(p(StyleId::Title, "Project Name"));
     v.push(styled(StyleId::Normal, "09.04.20XX", |c| c.color = Some(Rgb(0x99, 0x99, 0x99)), |_| {}));
     v.push(Block::Para(Paragraph::new(StyleId::Normal)));
@@ -314,13 +254,9 @@ fn t_project_proposal(doc: &mut Document) {
 }
 
 fn t_brochure(doc: &mut Document) {
-    let pal = [Rgb(0xFF, 0xFF, 0xFF), Rgb(0xD8, 0x1B, 0x60), Rgb(0x26, 0x26, 0x26), Rgb(0xF4, 0x8F, 0xB1), Rgb(0x88, 0x0E, 0x4F)];
     heading_style(doc, StyleId::Title, "Roboto", 34.0, Rgb(0x26, 0x26, 0x26), true);
     heading_style(doc, StyleId::H1, "Roboto", 18.0, Rgb(0xD8, 0x1B, 0x60), true);
     let mut v = vec![p(StyleId::Normal, "Company Name"), p(StyleId::Title, "Product Brochure"), styled(StyleId::Subtitle, "09.04.20XX", |_| {}, |_| {})];
-    if let Some(b) = image_block(doc, geometric_art(1000, 1000, &pal), 300.0) {
-        v.push(b);
-    }
     v.push(p(StyleId::H1, "Lorem Ipsum Dolor"));
     v.push(p(StyleId::Normal, LOREM));
     v.push(p(StyleId::H1, "Sit Amet"));
@@ -389,13 +325,9 @@ fn t_meeting(doc: &mut Document) {
 }
 
 fn t_newsletter(doc: &mut Document) {
-    let pal = [Rgb(0xF3, 0xE5, 0xF5), Rgb(0x8E, 0x24, 0xAA), Rgb(0xFF, 0xB3, 0x00), Rgb(0x4A, 0x14, 0x8C), Rgb(0xCE, 0x93, 0xD8)];
     heading_style(doc, StyleId::Title, "Lato", 36.0, Rgb(0x4A, 0x14, 0x8C), true);
     heading_style(doc, StyleId::H1, "Lato", 18.0, Rgb(0x8E, 0x24, 0xAA), true);
     let mut v = vec![styled(StyleId::Normal, "COMPANY NAME \u{00B7} ISSUE #1", |c| { c.bold = Some(true); c.color = Some(Rgb(0x8E, 0x24, 0xAA)); }, |_| {}), p(StyleId::Title, "Newsletter")];
-    if let Some(b) = image_block(doc, geometric_art(1200, 500, &pal), 468.0) {
-        v.push(b);
-    }
     v.push(p(StyleId::H1, "We have a surprise"));
     v.push(p(StyleId::Normal, LOREM));
     v.push(p(StyleId::H1, "Upcoming events"));

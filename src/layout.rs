@@ -513,7 +513,7 @@ impl Breaker {
                 }
                 TK::Tab => {
                     let pos = x0_rel + w;
-                    let next = ((pos + 0.01) / 36.0).floor() * 36.0 + 36.0;
+                    let next = ((pos + 0.01) / TAB_STOP).floor() * TAB_STOP + TAB_STOP;
                     let tw = (next - pos).max(2.0);
                     if w + tw > avail && j > a {
                         // tab wraps to next line

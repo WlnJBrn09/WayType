@@ -149,20 +149,20 @@ pub fn global_shortcuts(app: &mut App, ctx: &egui::Context) {
 pub fn show(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     if !app.ui.menus_hidden {
-        egui::Panel::top("wt_title").exact_size(TITLE_H).frame(egui::Frame::NONE.fill(APP_BG)).show(ui, |ui| title_bar(app, ui));
+        egui::Panel::top("wt_title").exact_size(TITLE_H).frame(egui::Frame::NONE.fill(APP_BG())).show(ui, |ui| title_bar(app, ui));
     }
-    egui::Panel::top("wt_toolbar").exact_size(if app.settings.show_equation_toolbar { TOOLBAR_H + 40.0 } else { TOOLBAR_H }).frame(egui::Frame::NONE.fill(APP_BG)).show(ui, |ui| toolbar(app, ui));
+    egui::Panel::top("wt_toolbar").exact_size(if app.settings.show_equation_toolbar { TOOLBAR_H + 40.0 } else { TOOLBAR_H }).frame(egui::Frame::NONE.fill(APP_BG())).show(ui, |ui| toolbar(app, ui));
     if let Some(side) = app.ui.side.clone() {
         // a narrow window gives the side panel the whole width (it has its own close button)
         let win_w = ctx.content_rect().width();
         let side_w = if win_w < 720.0 { win_w } else { 340.0 };
-        egui::Panel::right("wt_side").exact_size(side_w).resizable(false).frame(egui::Frame::NONE.fill(Color32::WHITE).inner_margin(egui::Margin::ZERO)).show(ui, |ui| {
+        egui::Panel::right("wt_side").exact_size(side_w).resizable(false).frame(egui::Frame::NONE.fill(SURFACE()).inner_margin(egui::Margin::ZERO)).show(ui, |ui| {
             crate::ui_panels::show(app, ui, side);
         });
     }
     egui::CentralPanel::no_frame().show(ui, |ui| {
         let full = ui.max_rect();
-        ui.painter().rect_filled(full, 0.0, APP_BG);
+        ui.painter().rect_filled(full, 0.0, APP_BG());
         let mut rect = full;
         let ruler = app.settings.show_ruler && !app.ed.doc.pageless;
         if ruler {
@@ -186,7 +186,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         } else if app.ui.outline_overlay {
             let pr = Rect::from_min_max(rect.min, pos2(rect.left() + OUTLINE_W.min(full.width() - 32.0), rect.bottom()));
             shadow(ui.painter(), pr, 0.0);
-            ui.painter().rect_filled(pr, 0.0, APP_BG);
+            ui.painter().rect_filled(pr, 0.0, APP_BG());
             app.ui.canvas_overlays.push(pr);
             let mut cu = ui.new_child(egui::UiBuilder::new().max_rect(pr));
             cu.set_clip_rect(pr);
@@ -197,8 +197,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         } else {
             let r = Rect::from_min_size(rect.min + vec2(20.0, 16.0), vec2(40.0, 40.0));
             let resp = ui.interact(r, Id::unique("outline_open"), Sense::click());
-            ui.painter().circle_filled(r.center(), 20.0, if resp.hovered() { ACCENT_SOFT } else { TOOLBAR_BG });
-            paint_icon(ui, r.center(), "list_alt", 20.0, TEXT2);
+            ui.painter().circle_filled(r.center(), 20.0, if resp.hovered() { ACCENT_SOFT() } else { TOOLBAR_BG() });
+            paint_icon(ui, r.center(), "list_alt", 20.0, TEXT2());
             tooltip_gc(ui, &resp);
             tooltip(ui, &resp, "Show tabs & outlines");
             if resp.clicked() {
@@ -222,7 +222,7 @@ fn title_bar(app: &mut App, ui: &mut Ui) {
     let lr = Rect::from_center_size(pos2(r.left() + 33.0, r.top() + 36.0), vec2(42.0, 42.0));
     let lresp = ui.interact(lr, Id::unique("logo"), Sense::click());
     if lresp.hovered() {
-        ui.painter().circle_filled(lr.center(), 22.0, HOVER);
+        ui.painter().circle_filled(lr.center(), 22.0, HOVER());
     }
     crate::logo::paint(ui.painter(), lr.shrink(2.0));
     tooltip_gc(ui, &lresp);
@@ -239,13 +239,24 @@ fn title_bar(app: &mut App, ui: &mut Ui) {
     let title_max = if title_icons { (cluster_left - tx - 96.0).min(520.0) } else { (cluster_left - tx - 8.0).max(40.0) };
     let title_font = ui_font(18.0);
     if let Some(mut t) = app.ui.title_edit.take() {
-        let w = (ctx.fonts_mut(|f| f.layout_no_wrap(t.clone(), title_font.clone(), TEXT).size().x) + 24.0).clamp(120.0_f32.min(title_max), title_max);
+        // same box as the hover outline, so the text doesn't jump when editing starts
+        let w = (ctx.fonts_mut(|f| f.layout_no_wrap(t.clone(), title_font.clone(), TEXT()).size().x) + 18.0).clamp(40.0_f32.min(title_max), title_max);
         let id = Id::unique("title_edit");
+        // egui gives text edits a 28px minimum height, so lay it out 28px tall around the 24px
+        // box: the text then sits exactly where the hover state draws it.
+        let boxr = Rect::from_min_size(pos2(tx, ty), vec2(w, 24.0));
         let resp = ui.put(
-            Rect::from_min_size(pos2(tx, ty), vec2(w, 24.0)),
-            egui::TextEdit::singleline(&mut t).id(id).font(title_font.clone()).margin(egui::Margin::symmetric(6, 1)).frame(egui::Frame::NONE),
+            boxr.expand2(vec2(0.0, 2.0)),
+            egui::TextEdit::singleline(&mut t)
+                .id(id)
+                .font(title_font.clone())
+                .min_size(vec2(w, 28.0))
+                .desired_width(f32::INFINITY)
+                .align(egui::Align2::LEFT_CENTER)
+                // margin() is ignored once a frame is given, so the padding goes on the frame
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 0))),
         );
-        ui.painter().rect_stroke(resp.rect, 4.0, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+        ui.painter().rect_stroke(boxr, 4.0, Stroke::new(2.0, ACCENT()), StrokeKind::Inside);
         if !resp.has_focus() && !resp.lost_focus() {
             resp.request_focus();
         }
@@ -261,15 +272,15 @@ fn title_bar(app: &mut App, ui: &mut Ui) {
             app.ui.title_edit = Some(t);
         }
     } else {
-        let g = ctx.fonts_mut(|f| f.layout_no_wrap(app.ed.doc.title.clone(), title_font.clone(), TEXT));
+        let g = ctx.fonts_mut(|f| f.layout_no_wrap(app.ed.doc.title.clone(), title_font.clone(), TEXT()));
         let w = (g.size().x + 12.0).min(title_max);
         let tr = Rect::from_min_size(pos2(tx, ty), vec2(w, 24.0));
         let resp = ui.interact(tr, Id::unique("title"), Sense::click());
         if resp.hovered() {
-            ui.painter().rect_stroke(tr, 4.0, Stroke::new(1.0, TEXT2), StrokeKind::Inside);
+            ui.painter().rect_stroke(tr, 4.0, Stroke::new(1.0, TEXT2()), StrokeKind::Inside);
             ctx.set_cursor_icon(egui::CursorIcon::Text);
         }
-        ui.painter().with_clip_rect(tr).galley(pos2(tx + 6.0, ty + 12.0 - g.size().y / 2.0), g, TEXT);
+        ui.painter().with_clip_rect(tr).galley(pos2(tx + 6.0, ty + 12.0 - g.size().y / 2.0), g, TEXT());
         tooltip_gc(ui, &resp);
         tooltip(ui, &resp, "Rename");
         if resp.clicked() && !app.ed.readonly() {
@@ -294,12 +305,12 @@ fn title_icons_row(app: &mut App, ui: &mut Ui, ctx: &egui::Context, tr: Rect) {
         let sr = Rect::from_center_size(pos2(x + 13.0, ty + 12.0), vec2(26.0, 26.0));
         let sresp = ui.interact(sr, Id::unique("star"), Sense::click());
         if sresp.hovered() {
-            ui.painter().circle_filled(sr.center(), 13.0, HOVER);
+            ui.painter().circle_filled(sr.center(), 13.0, HOVER());
         }
         if starred {
             paint_icon_filled(ui, sr.center(), "star", 18.0, Color32::from_rgb(0xF4, 0xB4, 0x00));
         } else {
-            paint_icon(ui, sr.center(), "star", 18.0, TEXT2);
+            paint_icon(ui, sr.center(), "star", 18.0, TEXT2());
         }
         tooltip_gc(ui, &sresp);
         tooltip(ui, &sresp, if starred { "Remove from starred" } else { "Star" });
@@ -317,9 +328,9 @@ fn title_icons_row(app: &mut App, ui: &mut Ui, ctx: &egui::Context, tr: Rect) {
         let fr = Rect::from_center_size(pos2(x + 13.0, ty + 12.0), vec2(26.0, 26.0));
         let fresp = ui.interact(fr, Id::unique("folder"), Sense::click());
         if fresp.hovered() {
-            ui.painter().circle_filled(fr.center(), 13.0, HOVER);
+            ui.painter().circle_filled(fr.center(), 13.0, HOVER());
         }
-        paint_icon(ui, fr.center(), "drive_file_move", 18.0, TEXT2);
+        paint_icon(ui, fr.center(), "drive_file_move", 18.0, TEXT2());
         tooltip_gc(ui, &fresp);
         tooltip(ui, &fresp, "Save as");
         if fresp.clicked() {
@@ -335,7 +346,7 @@ fn title_icons_row(app: &mut App, ui: &mut Ui, ctx: &egui::Context, tr: Rect) {
         } else {
             ("cloud_done", "Saved to this computer")
         };
-        paint_icon(ui, cr.center(), ic, 18.0, TEXT2);
+        paint_icon(ui, cr.center(), ic, 18.0, TEXT2());
         tooltip_gc(ui, &cresp);
         tooltip(ui, &cresp, tip);
     }
@@ -344,7 +355,7 @@ fn title_icons_row(app: &mut App, ui: &mut Ui, ctx: &egui::Context, tr: Rect) {
 fn menu_bar(app: &mut App, ui: &mut Ui, ctx: &egui::Context, tx: f32, my: f32, limit: f32) {
     let mut mx = tx - 1.0;
     let ms = menus();
-    let widths: Vec<f32> = ms.iter().map(|(n, _)| ctx.fonts_mut(|f| f.layout_no_wrap(n.to_string(), ui_font(14.0), TEXT).size().x) + 14.0).collect();
+    let widths: Vec<f32> = ms.iter().map(|(n, _)| ctx.fonts_mut(|f| f.layout_no_wrap(n.to_string(), ui_font(14.0), TEXT()).size().x) + 14.0).collect();
     let all: f32 = widths.iter().sum();
     // menus that do not fit fold into a trailing "⋯" menu
     let mut fit = ms.len();
@@ -360,16 +371,16 @@ fn menu_bar(app: &mut App, ui: &mut Ui, ctx: &egui::Context, tx: f32, my: f32, l
         }
     }
     for (i, (name, _)) in ms.iter().enumerate().take(fit) {
-        let g = ctx.fonts_mut(|f| f.layout_no_wrap(name.to_string(), ui_font(14.0), TEXT));
+        let g = ctx.fonts_mut(|f| f.layout_no_wrap(name.to_string(), ui_font(14.0), TEXT()));
         let mr = Rect::from_min_size(pos2(mx, my), vec2(g.size().x + 14.0, 24.0));
         let resp = ui.interact(mr, Id::unique(("menubar", i)), Sense::click());
         let open = app.ui.popup == Some(Popup::Menu(i));
         if open {
-            ui.painter().rect_filled(mr, 4.0, ACCENT_SOFT);
+            ui.painter().rect_filled(mr, 4.0, ACCENT_SOFT());
         } else if resp.hovered() {
-            ui.painter().rect_filled(mr, 4.0, HOVER);
+            ui.painter().rect_filled(mr, 4.0, HOVER());
         }
-        ui.painter().galley(pos2(mr.left() + 7.0, mr.center().y - g.size().y / 2.0), g, TEXT);
+        ui.painter().galley(pos2(mr.left() + 7.0, mr.center().y - g.size().y / 2.0), g, TEXT());
         if resp.clicked() {
             if open {
                 app.ui.popup = None;
@@ -387,11 +398,11 @@ fn menu_bar(app: &mut App, ui: &mut Ui, ctx: &egui::Context, tx: f32, my: f32, l
         let pop = Popup::Menu(MENU_MORE + fit);
         let open = app.ui.popup == Some(pop);
         if open {
-            ui.painter().rect_filled(mr, 4.0, ACCENT_SOFT);
+            ui.painter().rect_filled(mr, 4.0, ACCENT_SOFT());
         } else if resp.hovered() {
-            ui.painter().rect_filled(mr, 4.0, HOVER);
+            ui.painter().rect_filled(mr, 4.0, HOVER());
         }
-        paint_icon(ui, mr.center(), "more_horiz", 20.0, TEXT);
+        paint_icon(ui, mr.center(), "more_horiz", 20.0, TEXT());
         tooltip_gc(ui, &resp);
         tooltip(ui, &resp, "More menus");
         if resp.clicked() {
@@ -420,15 +431,15 @@ fn right_cluster(app: &mut App, ui: &mut Ui, r: Rect) {
     let cmresp = ui.interact(cmr, Id::unique("comments_btn"), Sense::click());
     let active = matches!(app.ui.side, Some(Side::Comments));
     if active {
-        ui.painter().circle_filled(cmr.center(), 20.0, ACCENT_SOFT);
+        ui.painter().circle_filled(cmr.center(), 20.0, ACCENT_SOFT());
     } else if cmresp.hovered() {
-        ui.painter().circle_filled(cmr.center(), 20.0, HOVER);
+        ui.painter().circle_filled(cmr.center(), 20.0, HOVER());
     }
-    paint_icon(ui, cmr.center(), "comment", 24.0, TEXT2);
+    paint_icon(ui, cmr.center(), "comment", 24.0, TEXT2());
     let open_count = app.ed.doc.comments.iter().filter(|c| !c.resolved).count();
     if open_count > 0 {
         let b = cmr.center() + vec2(10.0, -10.0);
-        ui.painter().circle_filled(b, 7.0, ACCENT);
+        ui.painter().circle_filled(b, 7.0, ACCENT());
         ui.painter().text(b, Align2::CENTER_CENTER, open_count.min(99).to_string(), ui_font_medium(9.0), Color32::WHITE);
     }
     tooltip_gc(ui, &cmresp);
@@ -440,11 +451,11 @@ fn right_cluster(app: &mut App, ui: &mut Ui, r: Rect) {
     let hresp = ui.interact(hr, Id::unique("sugg_btn"), Sense::click());
     let sactive = matches!(app.ui.side, Some(Side::Suggestions));
     if sactive {
-        ui.painter().circle_filled(hr.center(), 20.0, ACCENT_SOFT);
+        ui.painter().circle_filled(hr.center(), 20.0, ACCENT_SOFT());
     } else if hresp.hovered() {
-        ui.painter().circle_filled(hr.center(), 20.0, HOVER);
+        ui.painter().circle_filled(hr.center(), 20.0, HOVER());
     }
-    paint_icon(ui, hr.center(), "rate_review", 24.0, TEXT2);
+    paint_icon(ui, hr.center(), "rate_review", 24.0, TEXT2());
     tooltip_gc(ui, &hresp);
     tooltip(ui, &hresp, "Review suggested edits");
     if hresp.clicked() {
@@ -491,12 +502,12 @@ fn tb_drop(app: &mut App, ui: &mut Ui, icon_name: &str, tip: &str, p: Popup, act
     let open = app.ui.popup == Some(p);
     let (rect, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
     if open || active {
-        ui.painter().rect_filled(rect, 4.0, ACCENT_SOFT);
+        ui.painter().rect_filled(rect, 4.0, ACCENT_SOFT());
     } else if resp.hovered() {
-        ui.painter().rect_filled(rect, 4.0, HOVER);
+        ui.painter().rect_filled(rect, 4.0, HOVER());
     }
-    paint_icon(ui, pos2(rect.left() + 13.0, rect.center().y), icon_name, 20.0, if active { ACCENT_DARK } else { TEXT2 });
-    paint_icon(ui, pos2(rect.right() - 8.0, rect.center().y), "arrow_drop_down", 18.0, TEXT2);
+    paint_icon(ui, pos2(rect.left() + 13.0, rect.center().y), icon_name, 20.0, if active { ACCENT_DARK() } else { TEXT2() });
+    paint_icon(ui, pos2(rect.right() - 8.0, rect.center().y), "arrow_drop_down", 18.0, TEXT2());
     tooltip_gc(ui, &resp);
     tooltip(ui, &resp, tip);
     if resp.clicked() {
@@ -571,9 +582,9 @@ fn tb_draw(app: &mut App, ui: &mut Ui, t: Tb) {
         Tb::Search => {
             let (rect, resp) = ui.allocate_exact_size(vec2(TB_W, 28.0), Sense::click());
             if resp.hovered() {
-                ui.painter().rect_filled(rect, 4.0, HOVER);
+                ui.painter().rect_filled(rect, 4.0, HOVER());
             }
-            paint_icon(ui, rect.center(), "search", 20.0, TEXT2);
+            paint_icon(ui, rect.center(), "search", 20.0, TEXT2());
             tooltip_gc(ui, &resp);
             tooltip(ui, &resp, "Search the menus (Alt+/)");
             if resp.clicked() {
@@ -617,7 +628,7 @@ fn tb_draw(app: &mut App, ui: &mut Ui, t: Tb) {
                 vec2(32.0, 26.0),
                 egui::TextEdit::singleline(&mut txt).id(id).font(ui_font(14.0)).align(egui::Align2::CENTER_CENTER).margin(egui::Margin::symmetric(2, 4)).frame(egui::Frame::NONE),
             );
-            ui.painter().rect_stroke(resp.rect, 4.0, if resp.has_focus() { Stroke::new(2.0, ACCENT) } else { Stroke::new(1.0, TEXT2) }, StrokeKind::Inside);
+            ui.painter().rect_stroke(resp.rect, 4.0, if resp.has_focus() { Stroke::new(2.0, ACCENT()) } else { Stroke::new(1.0, TEXT2()) }, StrokeKind::Inside);
             tooltip_gc(ui, &resp);
             tooltip(ui, &resp, "Font size");
             if resp.has_focus() {
@@ -696,7 +707,7 @@ fn toolbar(app: &mut App, ui: &mut Ui) {
     let outer = ui.max_rect();
     let side = if outer.width() < 600.0 { 8.0 } else { 19.0 };
     let bar = Rect::from_min_max(pos2(outer.left() + side, outer.top() + 6.0), pos2(outer.right() - side - 2.0, outer.top() + 46.0));
-    ui.painter().rect_filled(bar, CornerRadius::same(24), TOOLBAR_BG);
+    ui.painter().rect_filled(bar, CornerRadius::same(24), TOOLBAR_BG());
     // right side shrinks first: the mode pill drops its label below 1180pt
     let narrow = bar.width() < 1180.0;
     let right_w = if narrow { 116.0 } else { 193.0 };
@@ -749,16 +760,16 @@ fn toolbar(app: &mut App, ui: &mut Ui) {
     let open = app.ui.popup == Some(Popup::Mode);
     let p = ui.painter();
     if open {
-        p.rect_filled(mr, 4.0, ACCENT_SOFT);
+        p.rect_filled(mr, 4.0, ACCENT_SOFT());
     } else if mresp.hovered() {
-        p.rect_filled(mr, 4.0, HOVER);
+        p.rect_filled(mr, 4.0, HOVER());
     }
-    let mc = if app.ed.mode == Mode::Suggesting { SUGGEST } else { TEXT2 };
+    let mc = if app.ed.mode == Mode::Suggesting { SUGGEST } else { TEXT2() };
     paint_icon(ui, pos2(mr.left() + 16.0, mr.center().y), mic, 20.0, mc);
     if !narrow {
-        ui.painter().text(pos2(mr.left() + 35.0, mr.center().y), Align2::LEFT_CENTER, mlabel, ui_font(14.0), if app.ed.mode == Mode::Suggesting { SUGGEST } else { TEXT });
+        ui.painter().text(pos2(mr.left() + 35.0, mr.center().y), Align2::LEFT_CENTER, mlabel, ui_font(14.0), if app.ed.mode == Mode::Suggesting { SUGGEST } else { TEXT() });
     }
-    paint_icon(ui, pos2(mr.right() - 12.0, mr.center().y), "arrow_drop_down", 20.0, TEXT2);
+    paint_icon(ui, pos2(mr.right() - 12.0, mr.center().y), "arrow_drop_down", 20.0, TEXT2());
     tooltip_gc(ui, &mresp);
     tooltip(ui, &mresp, "Editing mode");
     if mresp.clicked() {
@@ -767,9 +778,9 @@ fn toolbar(app: &mut App, ui: &mut Ui) {
     let cr = Rect::from_center_size(pos2(right_x - 14.0, bar.center().y), vec2(TB_W, 28.0));
     let cresp = ui.interact(cr, Id::unique("collapse_btn"), Sense::click());
     if cresp.hovered() {
-        ui.painter().rect_filled(cr, 4.0, HOVER);
+        ui.painter().rect_filled(cr, 4.0, HOVER());
     }
-    paint_icon(ui, cr.center(), if app.ui.menus_hidden { "keyboard_arrow_down" } else { "keyboard_arrow_up" }, 20.0, TEXT2);
+    paint_icon(ui, cr.center(), if app.ui.menus_hidden { "keyboard_arrow_down" } else { "keyboard_arrow_up" }, 20.0, TEXT2());
     tooltip_gc(ui, &cresp);
     tooltip(ui, &cresp, if app.ui.menus_hidden { "Show the menus (Ctrl+Shift+F)" } else { "Hide the menus (Ctrl+Shift+F)" });
     if cresp.clicked() {
@@ -791,17 +802,17 @@ fn bullet_split(app: &mut App, ui: &mut Ui, icon_name: &str, a: Action, p: Popup
     let lr = ui.interact(left, ui.scope_id().with((icon_name, "l")), Sense::click());
     let rr = ui.interact(right, ui.scope_id().with((icon_name, "r")), Sense::click());
     if active {
-        ui.painter().rect_filled(left, 4.0, ACCENT_SOFT);
+        ui.painter().rect_filled(left, 4.0, ACCENT_SOFT());
     } else if lr.hovered() {
-        ui.painter().rect_filled(left, 4.0, HOVER);
+        ui.painter().rect_filled(left, 4.0, HOVER());
     }
     if open {
-        ui.painter().rect_filled(right, 4.0, ACCENT_SOFT);
+        ui.painter().rect_filled(right, 4.0, ACCENT_SOFT());
     } else if rr.hovered() {
-        ui.painter().rect_filled(right, 4.0, HOVER);
+        ui.painter().rect_filled(right, 4.0, HOVER());
     }
-    paint_icon(ui, left.center(), icon_name, 20.0, if active { ACCENT_DARK } else { TEXT2 });
-    paint_icon(ui, right.center(), "arrow_drop_down", 18.0, TEXT2);
+    paint_icon(ui, left.center(), icon_name, 20.0, if active { ACCENT_DARK() } else { TEXT2() });
+    paint_icon(ui, right.center(), "arrow_drop_down", 18.0, TEXT2());
     tooltip_gc(ui, &lr);
     tooltip(ui, &lr, &format!("{} ({})", a.label(), a.shortcut()));
     tooltip_gc(ui, &rr);
@@ -835,9 +846,9 @@ fn size_list(app: &mut App, ctx: &egui::Context, anchor: Rect) {
         for s in sizes {
             let (r, resp) = ui.allocate_exact_size(vec2(56.0, 28.0), Sense::click());
             if resp.hovered() {
-                ui.painter().rect_filled(r, 0.0, HOVER);
+                ui.painter().rect_filled(r, 0.0, HOVER());
             }
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, s.to_string(), ui_font(14.0), TEXT);
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, s.to_string(), ui_font(14.0), TEXT());
             if resp.is_pointer_button_down_on() || resp.clicked() {
                 picked = Some(s);
             }
@@ -854,7 +865,7 @@ fn size_list(app: &mut App, ctx: &egui::Context, anchor: Rect) {
 
 fn equation_bar(app: &mut App, ui: &mut Ui, r: Rect) {
     let ctx = ui.ctx().clone();
-    ui.painter().rect_filled(r, CornerRadius::same(18), TOOLBAR_BG);
+    ui.painter().rect_filled(r, CornerRadius::same(18), TOOLBAR_BG());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(12.0, 3.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let ui = &mut child;
     if outlined_button(ui, "New equation", Some("add")).clicked() {
@@ -885,9 +896,9 @@ fn outline(app: &mut App, ui: &mut Ui, r: Rect) {
     let br = Rect::from_center_size(pos2(r.left() + 32.0, r.top() + 20.0), vec2(36.0, 36.0));
     let bresp = ui.interact(br, Id::unique("outline_close"), Sense::click());
     if bresp.hovered() {
-        p.circle_filled(br.center(), 18.0, HOVER);
+        p.circle_filled(br.center(), 18.0, HOVER());
     }
-    paint_icon(ui, br.center(), "arrow_back", 22.0, TEXT2);
+    paint_icon(ui, br.center(), "arrow_back", 22.0, TEXT2());
     tooltip_gc(ui, &bresp);
     tooltip(ui, &bresp, "Hide tabs & outlines");
     if bresp.clicked() {
@@ -899,13 +910,13 @@ fn outline(app: &mut App, ui: &mut Ui, r: Rect) {
         return;
     }
     y += 59.0;
-    p.text(pos2(r.left() + 26.0, y + 12.0), Align2::LEFT_CENTER, "Document tabs", ui_font_medium(14.0), TEXT2);
+    p.text(pos2(r.left() + 26.0, y + 12.0), Align2::LEFT_CENTER, "Document tabs", ui_font_medium(14.0), TEXT2());
     let ar = Rect::from_center_size(pos2(r.left() + 234.0_f32.min(x0 + w - 14.0), y + 12.0), vec2(32.0, 32.0));
     let aresp = ui.interact(ar, Id::unique("tab_add"), Sense::click());
     if aresp.hovered() {
-        p.circle_filled(ar.center(), 16.0, HOVER);
+        p.circle_filled(ar.center(), 16.0, HOVER());
     }
-    paint_icon(ui, ar.center(), "add", 22.0, TEXT2);
+    paint_icon(ui, ar.center(), "add", 22.0, TEXT2());
     tooltip_gc(ui, &aresp);
     tooltip(ui, &aresp, "Add tab");
     if aresp.clicked() && !app.ed.readonly() {
@@ -919,16 +930,16 @@ fn outline(app: &mut App, ui: &mut Ui, r: Rect) {
         let rr = Rect::from_min_size(pos2(x0, y), vec2(w, 38.4));
         let resp = ui.interact(rr, Id::unique(("tab_row", ti)), Sense::click());
         if sel {
-            p.rect_filled(rr, CornerRadius::same(19), ACCENT_SOFT);
+            p.rect_filled(rr, CornerRadius::same(19), ACCENT_SOFT());
         } else if resp.hovered() {
-            p.rect_filled(rr, CornerRadius::same(19), HOVER);
+            p.rect_filled(rr, CornerRadius::same(19), HOVER());
         }
         let t = &app.ed.doc.tabs[ti];
         let indent = t.depth as f32 * 16.0;
         if let Some(e) = &t.emoji {
-            p.text(pos2(rr.left() + 27.0 + indent, rr.center().y), Align2::CENTER_CENTER, e, ui_font(16.0), TEXT);
+            p.text(pos2(rr.left() + 27.0 + indent, rr.center().y), Align2::CENTER_CENTER, e, ui_font(16.0), TEXT());
         } else {
-            paint_icon(ui, pos2(rr.left() + 27.0 + indent, rr.center().y), "article", 20.0, TEXT2);
+            paint_icon(ui, pos2(rr.left() + 27.0 + indent, rr.center().y), "article", 20.0, TEXT2());
         }
         if let Some((ri, txt)) = &mut app.ui.tab_rename.clone().filter(|(i, _)| *i == ti) {
             let mut s = txt.clone();
@@ -951,16 +962,16 @@ fn outline(app: &mut App, ui: &mut Ui, r: Rect) {
                 Align2::LEFT_CENTER,
                 &t.title,
                 if sel { ui_font_medium(14.0) } else { ui_font(14.0) },
-                TEXT,
+                TEXT(),
             );
         }
         if resp.hovered() || sel {
             let mr = Rect::from_center_size(pos2(rr.right() - 27.0, rr.center().y), vec2(30.0, 30.0));
             let mresp = ui.interact(mr, Id::unique(("tab_more", ti)), Sense::click());
             if mresp.hovered() {
-                p.circle_filled(mr.center(), 15.0, HOVER);
+                p.circle_filled(mr.center(), 15.0, HOVER());
             }
-            paint_icon(ui, mr.center(), "more_vert", 20.0, TEXT2);
+            paint_icon(ui, mr.center(), "more_vert", 20.0, TEXT2());
             if mresp.clicked() {
                 open_popup(app, Popup::TitleMenu, mr);
                 app.ui.emoji_cat = ti;
@@ -977,9 +988,9 @@ fn outline(app: &mut App, ui: &mut Ui, r: Rect) {
             // outline headings
             let items = app.ed.outline();
             if items.is_empty() {
-                let g = ctx.fonts_mut(|f| f.layout("Headings you add to the document will appear here.".into(), ui_font(12.0), TEXT3, (w - 40.0).max(60.0)));
+                let g = ctx.fonts_mut(|f| f.layout("Headings you add to the document will appear here.".into(), ui_font(12.0), TEXT3(), (w - 40.0).max(60.0)));
                 let gh = g.size().y;
-                p.galley(pos2(rr.left() + 20.0, y + 6.0), g, TEXT3);
+                p.galley(pos2(rr.left() + 20.0, y + 6.0), g, TEXT3());
                 y += gh + 16.0;
             }
             let cur_heading = {
@@ -992,7 +1003,7 @@ fn outline(app: &mut App, ui: &mut Ui, r: Rect) {
             let guide_x = r.left() + 41.6;
             let guide_h = (shown as f32 * 36.0).min((r.bottom() - y).max(0.0));
             if shown > 0 {
-                p.line_segment([pos2(guide_x, y + 4.0), pos2(guide_x, y + guide_h - 4.0)], Stroke::new(1.0, DIVIDER));
+                p.line_segment([pos2(guide_x, y + 4.0), pos2(guide_x, y + guide_h - 4.0)], Stroke::new(1.0, DIVIDER()));
             }
             for (id, lvl, text, pos) in items {
                 let ind = 50.0 + (lvl.max(1).saturating_sub(min_lvl) as f32) * 12.0;
@@ -1002,18 +1013,18 @@ fn outline(app: &mut App, ui: &mut Ui, r: Rect) {
                 }
                 let hresp = ui.interact(hr, Id::unique(("heading", id)), Sense::click());
                 if hresp.hovered() {
-                    p.rect_filled(Rect::from_min_max(pos2(guide_x + 6.0, hr.top()), hr.max), CornerRadius::same(18), HOVER);
+                    p.rect_filled(Rect::from_min_max(pos2(guide_x + 6.0, hr.top()), hr.max), CornerRadius::same(18), HOVER());
                 }
                 let is_cur = cur_heading == Some(id);
                 if is_cur {
-                    p.line_segment([pos2(guide_x, hr.top() + 8.0), pos2(guide_x, hr.bottom() - 8.0)], Stroke::new(2.0, ACCENT));
+                    p.line_segment([pos2(guide_x, hr.top() + 8.0), pos2(guide_x, hr.bottom() - 8.0)], Stroke::new(2.0, ACCENT()));
                 }
                 p.with_clip_rect(Rect::from_min_max(hr.min, pos2(hr.right() - 8.0, hr.bottom()))).text(
                     pos2(hr.left() + ind, hr.center().y),
                     Align2::LEFT_CENTER,
                     text.trim(),
                     ui_font(14.0),
-                    if is_cur { ACCENT_DARK } else { TEXT2 },
+                    if is_cur { ACCENT_DARK() } else { TEXT2() },
                 );
                 if hresp.clicked() {
                     app.ed.set_caret(pos);
@@ -1043,13 +1054,13 @@ fn swatch_button(ui: &mut Ui, glyph: &str, tip: &str, open: bool, enabled: bool,
     let (rect, resp) = ui.allocate_exact_size(vec2(TB_W, 28.0), if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     if open {
-        p.rect_filled(rect, 4.0, ACCENT_SOFT);
+        p.rect_filled(rect, 4.0, ACCENT_SOFT());
     } else if resp.is_pointer_button_down_on() && enabled {
-        p.rect_filled(rect, 4.0, PRESSED);
+        p.rect_filled(rect, 4.0, PRESSED());
     } else if resp.hovered() && enabled {
-        p.rect_filled(rect, 4.0, HOVER);
+        p.rect_filled(rect, 4.0, HOVER());
     }
-    let col = if !enabled { DISABLED } else if open { ACCENT_DARK } else { TEXT2 };
+    let col = if !enabled { DISABLED() } else if open { ACCENT_DARK() } else { TEXT2() };
     let c = rect.center();
     // Material glyphs at 20px: the built-in bar spans x ±8.33, y bottom-7.6..-4.3.
     let bar = Rect::from_min_max(pos2(c.x - 8.4, rect.bottom() - 7.7), pos2(c.x + 8.4, rect.bottom() - 4.2));
@@ -1060,11 +1071,11 @@ fn swatch_button(ui: &mut Ui, glyph: &str, tip: &str, open: bool, enabled: bool,
             p.rect_filled(bar, 1.0, sc);
             // keep very light colours (white, pale yellow) visible
             if sc.r() as u16 + sc.g() as u16 + sc.b() as u16 > 690 {
-                p.rect_stroke(bar, 1.0, Stroke::new(1.0, DIVIDER), egui::StrokeKind::Inside);
+                p.rect_stroke(bar, 1.0, Stroke::new(1.0, DIVIDER()), egui::StrokeKind::Inside);
             }
         }
         Some(_) => {
-            p.rect_filled(bar, 1.0, DISABLED);
+            p.rect_filled(bar, 1.0, DISABLED());
         }
         None => {}
     }
@@ -1081,7 +1092,7 @@ fn swatch_button(ui: &mut Ui, glyph: &str, tip: &str, open: bool, enabled: bool,
 fn ruler_bar(app: &mut App, ui: &mut Ui, r: Rect) {
     let ctx = ui.ctx().clone();
     let p = ui.painter().clone();
-    p.rect_filled(r, 0.0, APP_BG);
+    p.rect_filled(r, 0.0, APP_BG());
     let layout = app.ed.layout.clone();
     let pi = app.ed.page_hint.unwrap_or(0).min(layout.pages.len().saturating_sub(1));
     let Some(pg) = layout.pages.get(pi) else { return };
@@ -1092,10 +1103,10 @@ fn ruler_bar(app: &mut App, ui: &mut Ui, r: Rect) {
     // Band: grey margins, white writing area, hairline frame.
     let band = Rect::from_min_max(pos2(left, r.top() + 6.0), pos2(right, r.bottom() - 4.0));
     let content = Rect::from_min_max(pos2(left + pg.left * s, band.top()), pos2(left + pg.right * s, band.bottom()));
-    let margin_fill = Color32::from_rgb(0xEC, 0xEC, 0xF4);
+    let margin_fill = if is_dark() { Color32::from_rgb(0x30, 0x30, 0x3A) } else { Color32::from_rgb(0xEC, 0xEC, 0xF4) };
     p.rect_filled(band, 3.0, margin_fill);
-    p.rect_filled(content, 0.0, Color32::WHITE);
-    p.rect_stroke(band, 3.0, Stroke::new(1.0, Color32::from_rgb(0xDD, 0xDD, 0xE6)), StrokeKind::Inside);
+    p.rect_filled(content, 0.0, SURFACE());
+    p.rect_stroke(band, 3.0, Stroke::new(1.0, LIGHT_DIVIDER()), StrokeKind::Inside);
     // ticks every 1/8 inch, measured from the left margin like Docs
     let unit = 72.0 * s / 8.0;
     let origin_x = content.left();
@@ -1114,7 +1125,7 @@ fn ruler_bar(app: &mut App, ui: &mut Ui, r: Rect) {
         }
         if i % 8 == 0 {
             if i != 0 && x > band.left() + 8.0 && x < band.right() - 8.0 {
-                p.text(pos2(x, cy + 0.5), Align2::CENTER_CENTER, (i / 8).abs().to_string(), label_font.clone(), TEXT3);
+                p.text(pos2(x, cy + 0.5), Align2::CENTER_CENTER, (i / 8).abs().to_string(), label_font.clone(), TEXT3());
             }
         } else {
             let h = if i % 4 == 0 { 3.5 } else { 1.5 };
@@ -1130,7 +1141,7 @@ fn ruler_bar(app: &mut App, ui: &mut Ui, r: Rect) {
     let fl = il + rp.indent_first * s;
     let ir = content.right() - rp.indent_right * s;
     let hot = |id: u8| ctx.read_response(Id::unique(("ruler_h", id))).is_some_and(|rr| rr.hovered() || rr.dragged());
-    let mcol = |id: u8| if hot(id) { ACCENT_DARK } else { ACCENT };
+    let mcol = |id: u8| if hot(id) { ACCENT_DARK() } else { ACCENT() };
     let tri = |x: f32, col: Color32| {
         // downward triangle hanging from the band top, white rim for contrast
         let y = band.top() + 0.5;
@@ -1139,7 +1150,7 @@ fn ruler_bar(app: &mut App, ui: &mut Ui, r: Rect) {
     };
     // first-line indent bar sits just above the band; triangles hang below its top edge
     let fl_r = Rect::from_min_max(pos2(fl - 6.0, r.top() + 1.5), pos2(fl + 6.0, band.top() - 1.5));
-    p.rect_filled(fl_r.expand(0.5), 1.5, Color32::WHITE);
+    p.rect_filled(fl_r.expand(0.5), 1.5, SURFACE());
     p.rect_filled(fl_r, 1.5, mcol(1));
     p.add(tri(il, mcol(0)));
     p.add(tri(ir, mcol(2)));
@@ -1175,7 +1186,7 @@ fn ruler_bar(app: &mut App, ui: &mut Ui, r: Rect) {
                     1 => fl,
                     _ => ir,
                 };
-                p.with_clip_rect(ctx.content_rect()).add(egui::Shape::dashed_line(&[pos2(gx, band.bottom()), pos2(gx, ctx.content_rect().bottom())], Stroke::new(1.0, ACCENT), 4.0, 3.0));
+                p.with_clip_rect(ctx.content_rect()).add(egui::Shape::dashed_line(&[pos2(gx, band.bottom()), pos2(gx, ctx.content_rect().bottom())], Stroke::new(1.0, ACCENT()), 4.0, 3.0));
                 match which {
                     0 => {
                         let v = clampf(x_pt, 0.0, (content.width() / s) - 36.0);
@@ -1207,7 +1218,7 @@ fn ruler_bar(app: &mut App, ui: &mut Ui, r: Rect) {
         let resp = ui.interact(hr, Id::unique(("ruler_m", lft)), Sense::drag());
         if resp.hovered() || resp.dragged() {
             ctx.set_cursor_icon(egui::CursorIcon::ResizeColumn);
-            p.line_segment([pos2(x, band.top() + 1.0), pos2(x, band.bottom() - 1.0)], Stroke::new(2.0, ACCENT));
+            p.line_segment([pos2(x, band.top() + 1.0), pos2(x, band.bottom() - 1.0)], Stroke::new(2.0, ACCENT()));
             let mv = if lft { pg.left } else { pg.w - pg.right };
             tooltip(ui, &resp, &format!("{}: {:.2} in", if lft { "Left margin" } else { "Right margin" }, mv / 72.0));
         }
@@ -1280,19 +1291,19 @@ fn popups(app: &mut App, ctx: &egui::Context) {
                     let def = app.ed.doc.styles.get(*st);
                     let size = def.char.size.unwrap_or(11.0).min(26.0) * 0.9 + 3.0;
                     let font = crate::fonts::FontKey::new(def.char.font.as_deref().unwrap_or("Arimo"), def.char.bold.unwrap_or(false), def.char.italic.unwrap_or(false)).family();
-                    let color = def.char.color.map(to_c32).unwrap_or(TEXT);
+                    let color = def.char.color.map(to_c32).unwrap_or(TEXT());
                     let h = (size * 1.4 + 10.0).max(32.0);
                     let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
                     if resp.hovered() || sub_open == Some(i) {
-                        ui.painter().rect_filled(r, 0.0, HOVER);
+                        ui.painter().rect_filled(r, 0.0, HOVER());
                     }
                     if *st == cur {
-                        paint_icon(ui, pos2(r.left() + 22.0, r.center().y), "check", 18.0, TEXT2);
+                        paint_icon(ui, pos2(r.left() + 22.0, r.center().y), "check", 18.0, TEXT2());
                     }
                     ui.painter().with_clip_rect(r).text(pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, st.name(), egui::FontId::new(size, font), color);
                     let ar = Rect::from_min_max(pos2(r.right() - 40.0, r.top()), r.max);
                     let aresp = ui.interact(ar, Id::unique(("style_arrow", i)), Sense::click());
-                    paint_icon(ui, ar.center(), "arrow_right", 20.0, TEXT2);
+                    paint_icon(ui, ar.center(), "arrow_right", 20.0, TEXT2());
                     if aresp.hovered() || aresp.clicked() {
                         app.ui.menu_path = vec![i];
                     }
@@ -1342,12 +1353,12 @@ fn popups(app: &mut App, ctx: &egui::Context) {
                 for name in crate::fonts::FAMILIES {
                     let (r, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
                     if resp.hovered() {
-                        ui.painter().rect_filled(r, 0.0, HOVER);
+                        ui.painter().rect_filled(r, 0.0, HOVER());
                     }
                     if cur == name {
-                        paint_icon(ui, pos2(r.left() + 20.0, r.center().y), "check", 18.0, TEXT2);
+                        paint_icon(ui, pos2(r.left() + 20.0, r.center().y), "check", 18.0, TEXT2());
                     }
-                    ui.painter().text(pos2(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, name, egui::FontId::new(15.0, crate::fonts::FontKey::new(name, false, false).family()), TEXT);
+                    ui.painter().text(pos2(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, name, egui::FontId::new(15.0, crate::fonts::FontKey::new(name, false, false).family()), TEXT());
                     if resp.clicked() {
                         let n = name.to_string();
                         app.ed.apply_char(t, move |c| c.font = Some(n.clone()));
@@ -1426,7 +1437,7 @@ fn popups(app: &mut App, ctx: &egui::Context) {
                             }
                             let (r, resp) = ui.allocate_exact_size(vec2(76.0, 84.0), Sense::click());
                             let pr = r.shrink(4.0);
-                            ui.painter().rect(pr, 2.0, Color32::WHITE, Stroke::new(if resp.hovered() { 2.0 } else { 1.0 }, if resp.hovered() { ACCENT } else { DIVIDER }), StrokeKind::Inside);
+                            ui.painter().rect(pr, 2.0, SURFACE(), Stroke::new(if resp.hovered() { 2.0 } else { 1.0 }, if resp.hovered() { ACCENT() } else { DIVIDER() }), StrokeKind::Inside);
                             for lv in 0..3 {
                                 let y = pr.top() + 16.0 + lv as f32 * 22.0;
                                 let x = pr.left() + 10.0 + lv as f32 * 10.0;
@@ -1437,7 +1448,7 @@ fn popups(app: &mut App, ctx: &egui::Context) {
                                 } else {
                                     crate::layout::BULLET_PRESETS[i][lv].to_string()
                                 };
-                                ui.painter().text(pos2(x, y), Align2::LEFT_CENTER, &label, egui::FontId::new(9.0, crate::fonts::FontKey::new("Arimo", false, false).family()), TEXT2);
+                                ui.painter().text(pos2(x, y), Align2::LEFT_CENTER, &label, egui::FontId::new(9.0, crate::fonts::FontKey::new("Arimo", false, false).family()), TEXT2());
                                 ui.painter().line_segment([pos2(x + 18.0, y), pos2(pr.right() - 6.0, y)], Stroke::new(2.0, Color32::from_gray(200)));
                             }
                             if resp.clicked() {
@@ -1458,13 +1469,13 @@ fn popups(app: &mut App, ctx: &egui::Context) {
                 ] {
                     let (r, resp) = ui.allocate_exact_size(vec2(w, 56.0), Sense::click());
                     if app.ed.mode == m {
-                        ui.painter().rect_filled(r, 0.0, ACCENT_SOFTER);
+                        ui.painter().rect_filled(r, 0.0, ACCENT_SOFTER());
                     } else if resp.hovered() {
-                        ui.painter().rect_filled(r, 0.0, HOVER);
+                        ui.painter().rect_filled(r, 0.0, HOVER());
                     }
-                    paint_icon(ui, pos2(r.left() + 28.0, r.center().y), ic, 22.0, TEXT2);
-                    ui.painter().text(pos2(r.left() + 56.0, r.center().y - 9.0), Align2::LEFT_CENTER, title, ui_font_medium(14.0), TEXT);
-                    ui.painter().text(pos2(r.left() + 56.0, r.center().y + 10.0), Align2::LEFT_CENTER, desc, ui_font(12.0), TEXT3);
+                    paint_icon(ui, pos2(r.left() + 28.0, r.center().y), ic, 22.0, TEXT2());
+                    ui.painter().text(pos2(r.left() + 56.0, r.center().y - 9.0), Align2::LEFT_CENTER, title, ui_font_medium(14.0), TEXT());
+                    ui.painter().text(pos2(r.left() + 56.0, r.center().y + 10.0), Align2::LEFT_CENTER, desc, ui_font(12.0), TEXT3());
                     if resp.clicked() {
                         picked = Some(a);
                     }
@@ -1480,20 +1491,20 @@ fn popups(app: &mut App, ctx: &egui::Context) {
                         let (r, resp) = ui.allocate_exact_size(vec2(80.0, 84.0), Sense::click());
                         let pr = r.shrink(4.0);
                         let on = cur == Some(preset);
-                        ui.painter().rect(pr, 2.0, Color32::WHITE, Stroke::new(if resp.hovered() || on { 2.0 } else { 1.0 }, if resp.hovered() || on { ACCENT } else { DIVIDER }), StrokeKind::Inside);
+                        ui.painter().rect(pr, 2.0, SURFACE(), Stroke::new(if resp.hovered() || on { 2.0 } else { 1.0 }, if resp.hovered() || on { ACCENT() } else { DIVIDER() }), StrokeKind::Inside);
                         for k in 0..3 {
                             let y = pr.top() + 18.0 + k as f32 * 22.0;
                             let b = Rect::from_center_size(pos2(pr.left() + 14.0, y), vec2(9.0, 9.0));
-                            ui.painter().rect_stroke(b, 1.5, Stroke::new(1.2, TEXT2), StrokeKind::Inside);
+                            ui.painter().rect_stroke(b, 1.5, Stroke::new(1.2, TEXT2()), StrokeKind::Inside);
                             let done = k == 0;
                             if done {
-                                ui.painter().line_segment([b.left_center() + vec2(1.5, 0.0), b.center_bottom() + vec2(0.0, -2.0)], Stroke::new(1.4, TEXT2));
-                                ui.painter().line_segment([b.center_bottom() + vec2(0.0, -2.0), b.right_top() + vec2(-1.0, 2.0)], Stroke::new(1.4, TEXT2));
+                                ui.painter().line_segment([b.left_center() + vec2(1.5, 0.0), b.center_bottom() + vec2(0.0, -2.0)], Stroke::new(1.4, TEXT2()));
+                                ui.painter().line_segment([b.center_bottom() + vec2(0.0, -2.0), b.right_top() + vec2(-1.0, 2.0)], Stroke::new(1.4, TEXT2()));
                             }
                             let lc = if done { Color32::from_gray(225) } else { Color32::from_gray(200) };
                             ui.painter().line_segment([pos2(b.right() + 6.0, y), pos2(pr.right() - 8.0, y)], Stroke::new(2.0, lc));
                             if done && preset == 0 {
-                                ui.painter().line_segment([pos2(b.right() + 4.0, y), pos2(pr.right() - 6.0, y)], Stroke::new(1.0, TEXT2));
+                                ui.painter().line_segment([pos2(b.right() + 4.0, y), pos2(pr.right() - 6.0, y)], Stroke::new(1.0, TEXT2()));
                             }
                         }
                         tooltip_gc(ui, &resp);
@@ -1552,16 +1563,16 @@ fn popups(app: &mut App, ctx: &egui::Context) {
                     for (k, (path, a, l)) in hits.iter().take(30).enumerate() {
                         let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), if app.enabled(a) { Sense::click() } else { Sense::hover() });
                         if resp.hovered() || (k == 0 && !q.is_empty()) {
-                            ui.painter().rect_filled(r, 0.0, HOVER);
+                            ui.painter().rect_filled(r, 0.0, HOVER());
                         }
                         if let Some(ic) = a.icon() {
-                            paint_icon(ui, pos2(r.left() + 24.0, r.center().y), ic, 18.0, TEXT2);
+                            paint_icon(ui, pos2(r.left() + 24.0, r.center().y), ic, 18.0, TEXT2());
                         }
-                        let col = if app.enabled(a) { TEXT } else { DISABLED };
+                        let col = if app.enabled(a) { TEXT() } else { DISABLED() };
                         ui.painter().text(pos2(r.left() + 48.0, r.center().y - 8.0), Align2::LEFT_CENTER, l, ui_font(14.0), col);
-                        ui.painter().text(pos2(r.left() + 48.0, r.center().y + 10.0), Align2::LEFT_CENTER, path, ui_font(11.0), TEXT3);
+                        ui.painter().text(pos2(r.left() + 48.0, r.center().y + 10.0), Align2::LEFT_CENTER, path, ui_font(11.0), TEXT3());
                         let sc = a.shortcut().split(' ').next().unwrap_or("");
-                        ui.painter().text(pos2(r.right() - 16.0, r.center().y), Align2::RIGHT_CENTER, sc, ui_font(12.0), TEXT3);
+                        ui.painter().text(pos2(r.right() - 16.0, r.center().y), Align2::RIGHT_CENTER, sc, ui_font(12.0), TEXT3());
                         if resp.clicked() || (k == 0 && enter && app.enabled(a)) {
                             picked = Some(*a);
                         }
@@ -1570,7 +1581,7 @@ fn popups(app: &mut App, ctx: &egui::Context) {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.add_space(16.0);
-                            label(ui, "No results", 13.0, TEXT3);
+                            label(ui, "No results", 13.0, TEXT3());
                         });
                         ui.add_space(8.0);
                     }
@@ -1690,10 +1701,10 @@ pub fn color_palette(app: &mut App, ui: &mut Ui, target: ColorTarget) -> Option<
     {
         let (r, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
         if resp.hovered() {
-            ui.painter().rect_filled(r, 0.0, HOVER);
+            ui.painter().rect_filled(r, 0.0, HOVER());
         }
-        paint_icon(ui, pos2(r.left() + 22.0, r.center().y), "format_color_reset", 18.0, TEXT2);
-        ui.painter().text(pos2(r.left() + 42.0, r.center().y), Align2::LEFT_CENTER, if highlight { "None" } else { "Reset" }, ui_font(14.0), TEXT);
+        paint_icon(ui, pos2(r.left() + 22.0, r.center().y), "format_color_reset", 18.0, TEXT2());
+        ui.painter().text(pos2(r.left() + 42.0, r.center().y), Align2::LEFT_CENTER, if highlight { "None" } else { "Reset" }, ui_font(14.0), TEXT());
         if resp.clicked() {
             out = Some(None);
         }
@@ -1711,10 +1722,10 @@ pub fn color_palette(app: &mut App, ui: &mut Ui, target: ColorTarget) -> Option<
             let col = rgb_u32(*c);
             ui.painter().circle_filled(cr.center(), 9.0, to_c32(col));
             if *c == 0xFFFFFF || ri == 0 && ci >= 7 {
-                ui.painter().circle_stroke(cr.center(), 9.0, Stroke::new(1.0, LIGHT_DIVIDER));
+                ui.painter().circle_stroke(cr.center(), 9.0, Stroke::new(1.0, LIGHT_DIVIDER()));
             }
             if resp.hovered() {
-                ui.painter().circle_stroke(cr.center(), 10.5, Stroke::new(1.5, TEXT2));
+                ui.painter().circle_stroke(cr.center(), 10.5, Stroke::new(1.5, TEXT2()));
             }
             tooltip_gc(ui, &resp);
             tooltip(ui, &resp, &format!("#{:06X}", c));
@@ -1727,14 +1738,14 @@ pub fn color_palette(app: &mut App, ui: &mut Ui, target: ColorTarget) -> Option<
     ui_popup::sep(ui, w);
     ui.horizontal(|ui| {
         ui.add_space(14.0);
-        label_medium(ui, "CUSTOM", 11.0, TEXT3);
+        label_medium(ui, "CUSTOM", 11.0, TEXT3());
     });
     ui.add_space(4.0);
     let (r, _) = ui.allocate_exact_size(vec2(w, cell + 4.0), Sense::hover());
     let pr = Rect::from_center_size(pos2(r.left() + 12.0 + cell / 2.0, r.center().y), vec2(20.0, 20.0));
     let presp = ui.interact(pr, Id::unique(("pal_plus", format!("{target:?}"))), Sense::click());
-    ui.painter().circle_stroke(pr.center(), 10.0, Stroke::new(1.0, OUTLINE));
-    paint_icon(ui, pr.center(), "add", 16.0, TEXT2);
+    ui.painter().circle_stroke(pr.center(), 10.0, Stroke::new(1.0, OUTLINE()));
+    paint_icon(ui, pr.center(), "add", 16.0, TEXT2());
     tooltip_gc(ui, &presp);
     tooltip(ui, &presp, "Add a custom color");
     if presp.clicked() {
@@ -1754,7 +1765,7 @@ pub fn color_palette(app: &mut App, ui: &mut Ui, target: ColorTarget) -> Option<
         let resp = ui.interact(cr, Id::unique(("pal_custom", i, highlight)), Sense::click());
         ui.painter().circle_filled(cr.center(), 9.0, to_c32(*c));
         if resp.hovered() {
-            ui.painter().circle_stroke(cr.center(), 10.5, Stroke::new(1.5, TEXT2));
+            ui.painter().circle_stroke(cr.center(), 10.5, Stroke::new(1.5, TEXT2()));
         }
         if resp.clicked() {
             out = Some(Some(*c));

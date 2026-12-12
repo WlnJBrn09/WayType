@@ -13,6 +13,8 @@ egui = "0.37"
 fastrand = "2.5.0"
 image = "0.25"
 krilla = "0.8.2"
+# on-device language model for the writing assistant (builds llama.cpp)
+llama-cpp-2 = { version = "0.1.161", default-features = false }
 pulldown-cmark = "0.13.6"
 quick-xml = "0.42.0"
 regex = "1.13.2"
@@ -23,3 +25,7 @@ spellbook = "0.4.2"
 tiny-skia = "0.12.0"
 unicode-segmentation = "1.13.3"
 zip = "9.9.0"
+
+# llama.cpp is unusably slow unoptimised, even in debug builds
+[profile.dev.package.llama-cpp-sys-2]
+opt-level = 3

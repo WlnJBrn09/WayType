@@ -67,6 +67,10 @@ pub struct Editor {
     redo: Vec<Snap>,
     last_kind: EditKind,
     last_time: f64,
+    /// Caret position right after the last typing/deleting edit. The word touching it is
+    /// still being written, so spelling leaves it alone until the caret moves on (space,
+    /// punctuation, a click or an arrow key).
+    pub typed_at: Option<Pos>,
     /// Bumped on every change (cache key; never goes back).
     pub rev: u64,
     /// Identity of the current content: restored by undo/redo, so undoing back to the
@@ -133,6 +137,7 @@ impl Editor {
             redo: Vec::new(),
             last_kind: EditKind::Other,
             last_time: 0.0,
+            typed_at: None,
             rev: 1,
             state: 1,
             saved_state: 1,
@@ -270,6 +275,7 @@ impl Editor {
         self.last_time = now;
     }
     pub fn changed(&mut self) {
+        self.typed_at = (matches!(self.last_kind, EditKind::Typing | EditKind::Deleting) && self.sel.is_caret()).then_some(self.sel.head);
         self.rev += 1;
         self.state = self.next_state;
         self.next_state += 1;
@@ -304,6 +310,7 @@ impl Editor {
         self.changed();
         self.state = s.state;
         self.last_kind = EditKind::Other;
+        self.typed_at = None;
         self.sel_image = None;
         self.sel_toc = None;
         self.pending = None;
@@ -512,6 +519,7 @@ impl Editor {
         if text.chars().count() == 1 {
             self.autocorrect(text.chars().next().unwrap(), prefs);
         }
+        self.typed_at = self.sel.is_caret().then_some(self.sel.head);
     }
 
     fn autocorrect(&mut self, ch: char, prefs: &Prefs) {
@@ -627,6 +635,31 @@ impl Editor {
         let (_, end) = self.replace_range(pos, pos.off - n, pos.off, with);
         self.sel = Selection::caret(Pos { off: end, ..pos });
         self.changed();
+    }
+
+    /// Replace chars [at.off, end) of a paragraph with `with`, if they still read `expect`,
+    /// as an undo step of its own (autocorrect and grammar fixes). The selection stays on
+    /// the same text. Returns whether the text was replaced.
+    pub fn apply_fix(&mut self, at: Pos, end: usize, expect: &str, with: &str, now: f64) -> bool {
+        if self.readonly() {
+            return false;
+        }
+        let Some(p) = self.para(&at) else { return false };
+        let raw: Vec<char> = p.raw_text().chars().collect();
+        if at.off > end || end > raw.len() || raw[at.off..end].iter().collect::<String>() != expect {
+            return false;
+        }
+        let (sel, typed) = (self.sel, self.typed_at);
+        let old_len = raw.len() as isize;
+        self.begin(EditKind::Other, now);
+        self.replace_range(at, at.off, end, with);
+        let delta = self.para(&at).map(|p| p.len() as isize).unwrap_or(old_len) - old_len;
+        let shift = |q: Pos| if q.story == at.story && q.p == at.p && q.off >= end { Pos { off: (q.off as isize + delta).max(0) as usize, ..q } } else { q };
+        self.sel = Selection { anchor: shift(sel.anchor), head: shift(sel.head) };
+        self.changed();
+        self.typed_at = typed.map(shift);
+        self.break_coalesce();
+        true
     }
 
     /// Replace the char at `off` (before the caret) with `ch`, keeping the caret after it.
@@ -754,7 +787,7 @@ impl Editor {
             if p.props.indent_left.unwrap_or(0.0) > 0.0 {
                 self.begin(EditKind::Other, now);
                 if let Some(p) = self.tab_mut().para_mut(pos.story, pos.p) {
-                    p.props.indent_left = Some((p.props.indent_left.unwrap_or(0.0) - 36.0).max(0.0));
+                    p.props.indent_left = Some((p.props.indent_left.unwrap_or(0.0) - TAB_STOP).max(0.0));
                 }
                 self.changed();
                 return;
@@ -1324,7 +1357,7 @@ impl Editor {
                     l.level = (l.level as i32 + delta).clamp(0, 8) as u8;
                 }
             } else {
-                let v = (p.props.indent_left.unwrap_or(0.0) + 36.0 * delta as f32).max(0.0);
+                let v = (p.props.indent_left.unwrap_or(0.0) + TAB_STOP * delta as f32).max(0.0);
                 p.props.indent_left = Some(v);
             }
         });

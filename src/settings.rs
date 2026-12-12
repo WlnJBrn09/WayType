@@ -43,6 +43,12 @@ pub struct Settings {
     pub home_sort: u8,
     #[serde(default)]
     pub home_hide_templates: bool,
+    #[serde(default)]
+    pub dark_mode: bool,
+    /// Writing assistant (on-device language model)
+    pub ai_autocorrect: bool,
+    pub ai_predict: bool,
+    pub ai_grammar: bool,
 }
 
 impl Default for Settings {
@@ -73,6 +79,10 @@ impl Default for Settings {
             default_pageless: None,
             home_sort: 0,
             home_hide_templates: false,
+            dark_mode: false,
+            ai_autocorrect: true,
+            ai_predict: true,
+            ai_grammar: true,
         }
     }
 }
@@ -105,6 +115,10 @@ impl Settings {
         self.recents.insert(0, Recent { path: path.to_path_buf(), title: title.to_string(), opened: chrono::Utc::now().timestamp(), starred });
         self.recents.truncate(60);
         self.save();
+    }
+    /// Whether any writing-assistant feature needs the language model.
+    pub fn ai_any(&self) -> bool {
+        self.ai_autocorrect || self.ai_predict || self.ai_grammar
     }
     pub fn prefs(&self) -> crate::editor::Prefs {
         crate::editor::Prefs {

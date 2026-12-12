@@ -14,7 +14,7 @@ fn panel_header(ui: &mut Ui, title: &str) -> bool {
     ui.add_space(14.0);
     ui.horizontal(|ui| {
         ui.add_space(20.0);
-        label(ui, title, 18.0, TEXT);
+        label(ui, title, 18.0, TEXT());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(12.0);
             if icon_button(ui, "close", "Close", false, true).clicked() {
@@ -31,11 +31,11 @@ fn section(ui: &mut Ui, id: &str, title: &str, icon_name: &str, default_open: bo
     let mut open = ui.data(|d| d.get_temp::<bool>(sid)).unwrap_or(default_open);
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(r, 0.0, HOVER);
+        ui.painter().rect_filled(r, 0.0, HOVER());
     }
-    paint_icon(ui, pos2(r.left() + 32.0, r.center().y), icon_name, 20.0, TEXT2);
-    ui.painter().text(pos2(r.left() + 56.0, r.center().y), Align2::LEFT_CENTER, title, ui_font_medium(14.0), TEXT);
-    paint_icon(ui, pos2(r.right() - 28.0, r.center().y), if open { "expand_less" } else { "expand_more" }, 22.0, TEXT2);
+    paint_icon(ui, pos2(r.left() + 32.0, r.center().y), icon_name, 20.0, TEXT2());
+    ui.painter().text(pos2(r.left() + 56.0, r.center().y), Align2::LEFT_CENTER, title, ui_font_medium(14.0), TEXT());
+    paint_icon(ui, pos2(r.right() - 28.0, r.center().y), if open { "expand_less" } else { "expand_more" }, 22.0, TEXT2());
     if resp.clicked() {
         open = !open;
     }
@@ -51,26 +51,26 @@ fn section(ui: &mut Ui, id: &str, title: &str, icon_name: &str, default_open: bo
         ui.add_space(10.0);
     }
     let y = ui.cursor().top();
-    ui.painter().line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(1.0, LIGHT_DIVIDER));
+    ui.painter().line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(1.0, LIGHT_DIVIDER()));
 }
 
 /// Slider row with label and value.
 fn slider(ui: &mut Ui, text: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, suffix: &str) -> egui::Response {
     ui.horizontal(|ui| {
-        label(ui, text, 13.0, TEXT2);
+        label(ui, text, 13.0, TEXT2());
     });
     ui.horizontal(|ui| {
         ui.spacing_mut().slider_width = ui.available_width() - 70.0;
         ui.add(egui::Slider::new(v, range).show_value(false).trailing_fill(true))
-            .union(ui.label(egui::RichText::new(format!("{:.0}{suffix}", *v)).font(ui_font(13.0)).color(TEXT2)))
+            .union(ui.label(egui::RichText::new(format!("{:.0}{suffix}", *v)).font(ui_font(13.0)).color(TEXT2())))
     })
     .inner
 }
 
 pub fn show(app: &mut App, ui: &mut Ui, side: Side) {
     let r = ui.max_rect();
-    ui.painter().rect_filled(r, 0.0, Color32::WHITE);
-    ui.painter().line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0, LIGHT_DIVIDER));
+    ui.painter().rect_filled(r, 0.0, SURFACE());
+    ui.painter().line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0, LIGHT_DIVIDER()));
     let title = match &side {
         Side::ImageOptions => "Image options",
         Side::Citations { .. } => "Citations",
@@ -116,7 +116,7 @@ fn image_options(app: &mut App, ui: &mut Ui) {
     let Some(img) = app.ed.selected_image_obj() else {
         ui.horizontal(|ui| {
             ui.add_space(24.0);
-            label(ui, "Select an image to see its options.", 14.0, TEXT3);
+            label(ui, "Select an image to see its options.", 14.0, TEXT3());
         });
         return;
     };
@@ -126,9 +126,9 @@ fn image_options(app: &mut App, ui: &mut Ui) {
         let mut h = m.height / 72.0;
         let mut lock = ui.data(|d| d.get_temp::<bool>(Id::unique("lock_ratio"))).unwrap_or(true);
         ui.horizontal(|ui| {
-            label(ui, "Width", 13.0, TEXT2);
+            label(ui, "Width", 13.0, TEXT2());
             let rw = ui.add(egui::DragValue::new(&mut w).speed(0.01).range(0.1..=22.0).suffix("\"").max_decimals(2));
-            label(ui, "Height", 13.0, TEXT2);
+            label(ui, "Height", 13.0, TEXT2());
             let rh = ui.add(egui::DragValue::new(&mut h).speed(0.01).range(0.1..=22.0).suffix("\"").max_decimals(2));
             if rw.changed() {
                 if lock {
@@ -151,10 +151,10 @@ fn image_options(app: &mut App, ui: &mut Ui) {
             }
         });
         ui.add_space(6.0);
-        label(ui, "Crop (%)", 13.0, TEXT2);
+        label(ui, "Crop (%)", 13.0, TEXT2());
         ui.horizontal(|ui| {
             for (i, n) in ["L", "T", "R", "B"].iter().enumerate() {
-                label(ui, n, 12.0, TEXT3);
+                label(ui, n, 12.0, TEXT3());
                 let mut v = m.crop[i] * 100.0;
                 if ui.add(egui::DragValue::new(&mut v).range(0.0..=45.0).speed(0.5).max_decimals(0)).changed() {
                     m.crop[i] = v / 100.0;
@@ -174,7 +174,7 @@ fn image_options(app: &mut App, ui: &mut Ui) {
         if m.wrap == Wrap::WrapText || m.wrap == Wrap::BreakText {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                label(ui, "Margin from text", 13.0, TEXT2);
+                label(ui, "Margin from text", 13.0, TEXT2());
                 let mut mm = m.margin / 72.0;
                 if ui.add(egui::DragValue::new(&mut mm).range(0.0..=2.0).speed(0.01).suffix("\"").max_decimals(2)).changed() {
                     m.margin = mm * 72.0;
@@ -184,13 +184,13 @@ fn image_options(app: &mut App, ui: &mut Ui) {
     });
     section(ui, "pos", "Position", "open_with", false, |ui| {
         if m.wrap == Wrap::Inline {
-            label(ui, "Position options are available when the image isn't in line with text.", 13.0, TEXT3);
+            label(ui, "Position options are available when the image isn't in line with text.", 13.0, TEXT3());
         } else {
             ui.horizontal(|ui| {
                 let (mut x, mut y) = (m.offset.0 / 72.0, m.offset.1 / 72.0);
-                label(ui, "X", 13.0, TEXT2);
+                label(ui, "X", 13.0, TEXT2());
                 ui.add(egui::DragValue::new(&mut x).speed(0.01).suffix("\"").max_decimals(2));
-                label(ui, "Y", 13.0, TEXT2);
+                label(ui, "Y", 13.0, TEXT2());
                 ui.add(egui::DragValue::new(&mut y).speed(0.01).suffix("\"").max_decimals(2));
                 m.offset = (x * 72.0, y * 72.0);
             });
@@ -236,7 +236,7 @@ fn image_options(app: &mut App, ui: &mut Ui) {
         }
     });
     section(ui, "alt", "Alt text", "short_text", false, |ui| {
-        label(ui, "Description", 13.0, TEXT2);
+        label(ui, "Description", 13.0, TEXT2());
         ui.add(egui::TextEdit::multiline(&mut m.alt_text).desired_width(ui.available_width()).desired_rows(3).font(ui_font(14.0)));
     });
     if m != img {
@@ -270,13 +270,13 @@ fn citations(app: &mut App, ui: &mut Ui, form: Option<Box<CitationSource>>, edit
             ui.add_space(20.0);
             ui.vertical(|ui| {
                 let w = 296.0;
-                label(ui, "Source type", 12.0, TEXT3);
+                label(ui, "Source type", 12.0, TEXT3());
                 let kinds: Vec<String> = crate::citations::KINDS.iter().map(|s| s.to_string()).collect();
                 if let Some(i) = select(ui, Id::unique("cite_kind"), &f.kind, &kinds, w) {
                     f.kind = kinds[i].clone();
                 }
                 ui.add_space(8.0);
-                label(ui, "Contributors", 12.0, TEXT3);
+                label(ui, "Contributors", 12.0, TEXT3());
                 let mut remove = None;
                 for (i, (first, last)) in f.contributors.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
@@ -290,7 +290,7 @@ fn citations(app: &mut App, ui: &mut Ui, form: Option<Box<CitationSource>>, edit
                 if let Some(i) = remove {
                     f.contributors.remove(i);
                 }
-                if ui.add(egui::Label::new(egui::RichText::new("+ Add contributor").font(ui_font_medium(13.0)).color(ACCENT_DARK)).sense(Sense::click())).clicked() {
+                if ui.add(egui::Label::new(egui::RichText::new("+ Add contributor").font(ui_font_medium(13.0)).color(ACCENT_DARK())).sense(Sense::click())).clicked() {
                     f.contributors.push((String::new(), String::new()));
                 }
                 ui.add_space(8.0);
@@ -358,28 +358,28 @@ fn citations(app: &mut App, ui: &mut Ui, form: Option<Box<CitationSource>>, edit
         ui.horizontal(|ui| {
             ui.add_space(20.0);
             ui.vertical(|ui| {
-                label_medium(ui, "No sources yet", 14.0, TEXT);
-                ui.add(egui::Label::new(egui::RichText::new("Add sources to cite them in your document, then insert a bibliography.").font(ui_font(13.0)).color(TEXT3)).wrap());
+                label_medium(ui, "No sources yet", 14.0, TEXT());
+                ui.add(egui::Label::new(egui::RichText::new("Add sources to cite them in your document, then insert a bibliography.").font(ui_font(13.0)).color(TEXT3())).wrap());
             });
         });
     }
     for s in &srcs {
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::click());
         if resp.hovered() {
-            ui.painter().rect_filled(r, 0.0, HOVER);
+            ui.painter().rect_filled(r, 0.0, HOVER());
         }
         let who = s.contributors.first().map(|c| format!("{} {}", c.0, c.1)).unwrap_or_default();
-        ui.painter().with_clip_rect(r).text(pos2(r.left() + 20.0, r.top() + 18.0), Align2::LEFT_CENTER, &s.title, ui_font_medium(14.0), TEXT);
-        ui.painter().with_clip_rect(r).text(pos2(r.left() + 20.0, r.top() + 38.0), Align2::LEFT_CENTER, format!("{} \u{00B7} {}", s.kind, who.trim()), ui_font(12.0), TEXT3);
+        ui.painter().with_clip_rect(r).text(pos2(r.left() + 20.0, r.top() + 18.0), Align2::LEFT_CENTER, &s.title, ui_font_medium(14.0), TEXT());
+        ui.painter().with_clip_rect(r).text(pos2(r.left() + 20.0, r.top() + 38.0), Align2::LEFT_CENTER, format!("{} \u{00B7} {}", s.kind, who.trim()), ui_font(12.0), TEXT3());
         let cite_r = Rect::from_min_size(pos2(r.left() + 20.0, r.top() + 48.0), vec2(48.0, 20.0));
         let cresp = ui.interact(cite_r, Id::unique(("cite", s.id)), Sense::click());
-        ui.painter().text(cite_r.left_center(), Align2::LEFT_CENTER, "Cite", ui_font_medium(13.0), if cresp.hovered() { ACCENT } else { ACCENT_DARK });
+        ui.painter().text(cite_r.left_center(), Align2::LEFT_CENTER, "Cite", ui_font_medium(13.0), if cresp.hovered() { ACCENT() } else { ACCENT_DARK() });
         let edit_r = Rect::from_min_size(pos2(r.left() + 70.0, r.top() + 48.0), vec2(40.0, 20.0));
         let eresp = ui.interact(edit_r, Id::unique(("cite_edit", s.id)), Sense::click());
-        ui.painter().text(edit_r.left_center(), Align2::LEFT_CENTER, "Edit", ui_font_medium(13.0), if eresp.hovered() { ACCENT } else { ACCENT_DARK });
+        ui.painter().text(edit_r.left_center(), Align2::LEFT_CENTER, "Edit", ui_font_medium(13.0), if eresp.hovered() { ACCENT() } else { ACCENT_DARK() });
         let del_r = Rect::from_min_size(pos2(r.left() + 116.0, r.top() + 48.0), vec2(50.0, 20.0));
         let dresp = ui.interact(del_r, Id::unique(("cite_del", s.id)), Sense::click());
-        ui.painter().text(del_r.left_center(), Align2::LEFT_CENTER, "Delete", ui_font_medium(13.0), if dresp.hovered() { ERROR_RED } else { TEXT3 });
+        ui.painter().text(del_r.left_center(), Align2::LEFT_CENTER, "Delete", ui_font_medium(13.0), if dresp.hovered() { ERROR_RED } else { TEXT3() });
         if cresp.clicked() {
             let txt = crate::citations::in_text(s, fmt, "");
             app.ed.begin(EditKind::Other, t);
@@ -433,7 +433,7 @@ fn toc_panel(app: &mut App, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.add_space(20.0);
             ui.vertical(|ui| {
-                label(ui, "This document has no table of contents.", 14.0, TEXT3);
+                label(ui, "This document has no table of contents.", 14.0, TEXT3());
                 ui.add_space(8.0);
                 if pill_button(ui, "Insert table of contents", true, true).clicked() {
                     app.run(&ctx, Action::InsertToc(1));
@@ -447,7 +447,7 @@ fn toc_panel(app: &mut App, ui: &mut Ui) {
     ui.horizontal(|ui| {
         ui.add_space(20.0);
         ui.vertical(|ui| {
-            label_medium(ui, "Formatting", 14.0, TEXT);
+            label_medium(ui, "Formatting", 14.0, TEXT());
             ui.add_space(4.0);
             for (st, l) in [(TocStyle::PlainNumbers, "Plain text"), (TocStyle::Dotted, "Dotted"), (TocStyle::Links, "With blue links")] {
                 if radio(ui, m.style == st, l).clicked() && m.style != st {
@@ -461,7 +461,7 @@ fn toc_panel(app: &mut App, ui: &mut Ui) {
             checkbox(ui, &mut m.show_numbers, "Show page numbers");
             checkbox(ui, &mut m.show_links, "Use links");
             ui.add_space(10.0);
-            label_medium(ui, "Levels", 14.0, TEXT);
+            label_medium(ui, "Levels", 14.0, TEXT());
             let names: Vec<String> = (1..=6).map(|i| format!("{i}")).collect();
             if let Some(i) = select(ui, Id::unique("toc_levels"), &m.levels.to_string(), &names, 120.0) {
                 m.levels = i as u8 + 1;
@@ -497,10 +497,10 @@ fn blocks_panel(app: &mut App, ui: &mut Ui) {
     for (i, (name, ic, _)) in crate::templates::BLOCKS.iter().enumerate() {
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
         if resp.hovered() {
-            ui.painter().rect_filled(r, 0.0, HOVER);
+            ui.painter().rect_filled(r, 0.0, HOVER());
         }
-        paint_icon(ui, pos2(r.left() + 32.0, r.center().y), ic, 20.0, TEXT2);
-        ui.painter().text(pos2(r.left() + 56.0, r.center().y), Align2::LEFT_CENTER, *name, ui_font(14.0), TEXT);
+        paint_icon(ui, pos2(r.left() + 32.0, r.center().y), ic, 20.0, TEXT2());
+        ui.painter().text(pos2(r.left() + 56.0, r.center().y), Align2::LEFT_CENTER, *name, ui_font(14.0), TEXT());
         if resp.clicked() {
             app.run(&ctx, Action::BuildingBlock(i as u8));
         }
@@ -524,9 +524,9 @@ fn watermark(app: &mut App, ui: &mut Ui, image_tab: bool) {
         for (i, l) in ["Image", "Text"].iter().enumerate() {
             let sel = (i == 0) == image_tab;
             let (r, resp) = ui.allocate_exact_size(vec2(148.0, 40.0), Sense::click());
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, *l, ui_font_medium(14.0), if sel { ACCENT_DARK } else { TEXT2 });
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, *l, ui_font_medium(14.0), if sel { ACCENT_DARK() } else { TEXT2() });
             if sel {
-                ui.painter().rect_filled(Rect::from_min_max(pos2(r.left() + 30.0, r.bottom() - 3.0), pos2(r.right() - 30.0, r.bottom())), 2.0, ACCENT);
+                ui.painter().rect_filled(Rect::from_min_max(pos2(r.left() + 30.0, r.bottom() - 3.0), pos2(r.right() - 30.0, r.bottom())), 2.0, ACCENT());
             }
             if resp.clicked() {
                 app.ui.side = Some(Side::Watermark { image: i == 0 });
@@ -556,7 +556,7 @@ fn watermark(app: &mut App, ui: &mut Ui, image_tab: bool) {
                     }
                 }
             } else {
-                label(ui, "Text", 12.0, TEXT3);
+                label(ui, "Text", 12.0, TEXT3());
                 text_field(ui, &mut wm.text, 296.0, "Enter text");
                 ui.add_space(10.0);
                 let fams: Vec<String> = crate::fonts::FAMILIES.iter().map(|s| s.to_string()).collect();
@@ -568,10 +568,10 @@ fn watermark(app: &mut App, ui: &mut Ui, image_tab: bool) {
                 });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    label(ui, "Color", 13.0, TEXT2);
+                    label(ui, "Color", 13.0, TEXT2());
                     let (cr, cresp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                     ui.painter().circle_filled(cr.center(), 12.0, to_c32(wm.color));
-                    ui.painter().circle_stroke(cr.center(), 12.0, Stroke::new(1.0, DIVIDER));
+                    ui.painter().circle_stroke(cr.center(), 12.0, Stroke::new(1.0, DIVIDER()));
                     if cresp.clicked() {
                         let (h, s, v) = crate::ui_chrome::rgb_to_hsv(wm.color);
                         app.ui.dialog = Some(Dialog::CustomColor { target: ColorTarget::Watermark, hex: format!("#{}", wm.color.hex()), h, s, v });
@@ -633,8 +633,8 @@ fn comments(app: &mut App, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.add_space(20.0);
             ui.vertical(|ui| {
-                label_medium(ui, "No comments yet", 14.0, TEXT);
-                ui.add(egui::Label::new(egui::RichText::new("Select text and choose \u{201C}Add comment\u{201D} (Ctrl+Alt+M) to start a discussion.").font(ui_font(13.0)).color(TEXT3)).wrap());
+                label_medium(ui, "No comments yet", 14.0, TEXT());
+                ui.add(egui::Label::new(egui::RichText::new("Select text and choose \u{201C}Add comment\u{201D} (Ctrl+Alt+M) to start a discussion.").font(ui_font(13.0)).color(TEXT3())).wrap());
             });
         });
     }
@@ -642,13 +642,13 @@ fn comments(app: &mut App, ui: &mut Ui) {
         let w = ui.available_width() - 32.0;
         ui.horizontal(|ui| {
             ui.add_space(16.0);
-            let frame = egui::Frame::NONE.fill(if c.resolved { Color32::from_gray(246) } else { Color32::from_rgb(0xF6, 0xF7, 0xFC) }).corner_radius(8).inner_margin(12.0);
+            let frame = egui::Frame::NONE.fill(if c.resolved { themed(Color32::from_gray(246), Color32::from_rgb(0x1D, 0x1D, 0x21)) } else { SURFACE_DIM() }).corner_radius(8).inner_margin(12.0);
             let resp = frame
                 .show(ui, |ui| {
                     ui.set_width(w - 24.0);
                     ui.horizontal(|ui| {
-                        label_medium(ui, &c.author, 13.0, TEXT);
-                        label(ui, &nice_date(&c.date), 11.0, TEXT3);
+                        label_medium(ui, &c.author, 13.0, TEXT());
+                        label(ui, &nice_date(&c.date), 11.0, TEXT3());
                         if c.resolved {
                             label(ui, "Resolved", 11.0, SUGGEST);
                         }
@@ -658,15 +658,15 @@ fn comments(app: &mut App, ui: &mut Ui) {
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(vec2(3.0, 18.0), Sense::hover());
                             ui.painter().rect_filled(r, 1.0, Color32::from_rgb(0xF4, 0xB4, 0x00));
-                            label(ui, &q, 12.0, TEXT3);
+                            label(ui, &q, 12.0, TEXT3());
                         });
                     }
-                    ui.add(egui::Label::new(egui::RichText::new(&c.text).font(ui_font(14.0)).color(TEXT)).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new(&c.text).font(ui_font(14.0)).color(TEXT())).wrap());
                     if !c.replies.is_empty() {
-                        label(ui, &format!("{} repl{}", c.replies.len(), if c.replies.len() == 1 { "y" } else { "ies" }), 12.0, ACCENT_DARK);
+                        label(ui, &format!("{} repl{}", c.replies.len(), if c.replies.len() == 1 { "y" } else { "ies" }), 12.0, ACCENT_DARK());
                     }
                     if c.resolved && !app.ed.readonly() {
-                        if ui.add(egui::Label::new(egui::RichText::new("Re-open").font(ui_font_medium(13.0)).color(ACCENT_DARK)).sense(Sense::click())).clicked() {
+                        if ui.add(egui::Label::new(egui::RichText::new("Re-open").font(ui_font_medium(13.0)).color(ACCENT_DARK())).sense(Sense::click())).clicked() {
                             app.ed.begin(EditKind::Other, t);
                             if let Some(cm) = app.ed.doc.comment_mut(c.id) {
                                 cm.resolved = false;
@@ -721,7 +721,7 @@ fn suggestions(app: &mut App, ui: &mut Ui) {
     if revs.is_empty() {
         ui.horizontal(|ui| {
             ui.add_space(20.0);
-            label(ui, "No suggested edits.", 14.0, TEXT3);
+            label(ui, "No suggested edits.", 14.0, TEXT3());
         });
         return;
     }
@@ -738,11 +738,11 @@ fn suggestions(app: &mut App, ui: &mut Ui) {
         let mut act = None;
         ui.horizontal(|ui| {
             ui.add_space(16.0);
-            egui::Frame::NONE.fill(Color32::from_rgb(0xF6, 0xF7, 0xFC)).corner_radius(8).inner_margin(12.0).show(ui, |ui| {
+            egui::Frame::NONE.fill(SURFACE_DIM()).corner_radius(8).inner_margin(12.0).show(ui, |ui| {
                 ui.set_width(w - 24.0);
                 ui.horizontal(|ui| {
-                    label_medium(ui, &rv.author, 13.0, TEXT);
-                    label(ui, &nice_date(&rv.date), 11.0, TEXT3);
+                    label_medium(ui, &rv.author, 13.0, TEXT());
+                    label(ui, &nice_date(&rv.date), 11.0, TEXT3());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_button(ui, "close", "Reject", false, !app.ed.readonly()).clicked() {
                             act = Some(false);
@@ -758,7 +758,7 @@ fn suggestions(app: &mut App, ui: &mut Ui) {
                 });
                 let verb = if rv.kind == RevKind::Insert { "Add" } else { "Delete" };
                 let short: String = txt.chars().take(100).collect();
-                ui.add(egui::Label::new(egui::RichText::new(format!("{verb}: \u{201C}{}\u{201D}", short.replace(OBJ, "\u{25A1}"))).font(ui_font(14.0)).color(TEXT)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(format!("{verb}: \u{201C}{}\u{201D}", short.replace(OBJ, "\u{25A1}"))).font(ui_font(14.0)).color(TEXT())).wrap());
             });
         });
         if let Some(a) = act {

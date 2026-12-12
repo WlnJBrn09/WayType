@@ -10,12 +10,12 @@ use crate::theme::*;
 fn color_row(ui: &mut Ui, id: Id, text: &str, c: &mut Rgb) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        label(ui, text, 13.0, TEXT2);
+        label(ui, text, 13.0, TEXT2());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (r, resp) = ui.allocate_exact_size(vec2(56.0, 28.0), Sense::click());
-            ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, OUTLINE), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, OUTLINE()), egui::StrokeKind::Inside);
             ui.painter().rect_filled(Rect::from_center_size(pos2(r.left() + 18.0, r.center().y), vec2(18.0, 18.0)), 2.0, to_c32(*c));
-            paint_icon(ui, pos2(r.right() - 14.0, r.center().y), "arrow_drop_down", 18.0, TEXT2);
+            paint_icon(ui, pos2(r.right() - 14.0, r.center().y), "arrow_drop_down", 18.0, TEXT2());
             let open_id = id.with("open");
             let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
             if resp.clicked() {
@@ -30,7 +30,7 @@ fn color_row(ui: &mut Ui, id: Id, text: &str, c: &mut Rgb) -> bool {
                             let resp = ui.interact(cr, id.with((ri, ci)), Sense::click());
                             ui.painter().circle_filled(cr.center(), 8.5, to_c32(rgb_u32(*v)));
                             if *v == 0xFFFFFF {
-                                ui.painter().circle_stroke(cr.center(), 8.5, Stroke::new(1.0, LIGHT_DIVIDER));
+                                ui.painter().circle_stroke(cr.center(), 8.5, Stroke::new(1.0, LIGHT_DIVIDER()));
                             }
                             if resp.clicked() {
                                 *c = rgb_u32(*v);
@@ -58,10 +58,10 @@ fn grid(ui: &mut Ui, spec: &mut ChartSpec) -> bool {
         egui::Grid::new("chart_data").spacing(vec2(2.0, 2.0)).show(ui, |ui| {
             // header row
             let (r, _) = ui.allocate_exact_size(vec2(cw, 26.0), Sense::hover());
-            ui.painter().rect_filled(r, 0.0, Color32::from_gray(240));
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Label", ui_font_medium(12.0), TEXT2);
+            ui.painter().rect_filled(r, 0.0, themed(Color32::from_gray(240), Color32::from_rgb(0x2E, 0x2E, 0x36)));
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, "Label", ui_font_medium(12.0), TEXT2());
             for s in spec.series.iter_mut() {
-                let resp = ui.add_sized(vec2(cw, 26.0), egui::TextEdit::singleline(&mut s.name).font(ui_font_medium(12.0)).background_color(Color32::from_gray(240)));
+                let resp = ui.add_sized(vec2(cw, 26.0), egui::TextEdit::singleline(&mut s.name).font(ui_font_medium(12.0)).background_color(themed(Color32::from_gray(240), Color32::from_rgb(0x2E, 0x2E, 0x36))));
                 changed |= resp.changed();
             }
             ui.end_row();
@@ -141,12 +141,12 @@ pub fn show(app: &mut App, ctx: &egui::Context, spec: &mut ChartSpec, tab: &mut 
         ui.set_max_size(size);
         let p = ui.painter().clone();
         shadow(&p, rect, 8.0);
-        p.rect_filled(rect, 8.0, Color32::WHITE);
-        p.text(pos2(rect.left() + 24.0, rect.top() + 30.0), Align2::LEFT_CENTER, if editing { "Edit chart" } else { "Insert chart" }, ui_font(20.0), TEXT);
+        p.rect_filled(rect, 8.0, SURFACE());
+        p.text(pos2(rect.left() + 24.0, rect.top() + 30.0), Align2::LEFT_CENTER, if editing { "Edit chart" } else { "Insert chart" }, ui_font(20.0), TEXT());
         let side_w = 360.0;
         // preview
         let pr = Rect::from_min_max(pos2(rect.left() + 24.0, rect.top() + 64.0), pos2(rect.right() - side_w - 24.0, rect.bottom() - 72.0));
-        p.rect_filled(pr, 4.0, Color32::from_gray(246));
+        p.rect_filled(pr, 4.0, themed(Color32::from_gray(246), Color32::from_rgb(0x1D, 0x1D, 0x23)));
         let aspect = 0.62;
         let pw = pr.width().min(pr.height() / aspect) - 24.0;
         let img_r = Rect::from_center_size(pr.center(), vec2(pw, pw * aspect));
@@ -168,9 +168,9 @@ pub fn show(app: &mut App, ctx: &egui::Context, spec: &mut ChartSpec, tab: &mut 
             for (i, l) in ["Setup", "Customize"].iter().enumerate() {
                 let (r, resp) = ui.allocate_exact_size(vec2(110.0, 40.0), Sense::click());
                 let sel = *tab == i;
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, *l, ui_font_medium(14.0), if sel { ACCENT_DARK } else { TEXT2 });
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, *l, ui_font_medium(14.0), if sel { ACCENT_DARK() } else { TEXT2() });
                 if sel {
-                    ui.painter().rect_filled(Rect::from_min_max(pos2(r.left() + 16.0, r.bottom() - 3.0), pos2(r.right() - 16.0, r.bottom())), 2.0, ACCENT);
+                    ui.painter().rect_filled(Rect::from_min_max(pos2(r.left() + 16.0, r.bottom() - 3.0), pos2(r.right() - 16.0, r.bottom())), 2.0, ACCENT());
                 }
                 if resp.clicked() {
                     *tab = i;
@@ -178,13 +178,13 @@ pub fn show(app: &mut App, ctx: &egui::Context, spec: &mut ChartSpec, tab: &mut 
             }
         });
         let y = side.cursor().top();
-        side.painter().line_segment([pos2(sr.left(), y), pos2(sr.right(), y)], Stroke::new(1.0, LIGHT_DIVIDER));
+        side.painter().line_segment([pos2(sr.left(), y), pos2(sr.right(), y)], Stroke::new(1.0, LIGHT_DIVIDER()));
         side.add_space(12.0);
         let mut changed = false;
         egui::ScrollArea::vertical().id_salt("chart_side").auto_shrink([false, false]).show(&mut side, |ui| {
             ui.set_width(sr.width() - 16.0);
             if *tab == 0 {
-                label(ui, "Chart type", 12.0, TEXT3);
+                label(ui, "Chart type", 12.0, TEXT3());
                 let kinds = [ChartKind::Column, ChartKind::Bar, ChartKind::Line, ChartKind::Pie];
                 let names: Vec<String> = kinds.iter().map(|k| k.name().to_string()).collect();
                 if let Some(i) = select(ui, Id::unique("chart_kind"), spec.kind.name(), &names, sr.width() - 24.0) {
@@ -203,7 +203,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, spec: &mut ChartSpec, tab: &mut 
                     changed |= checkbox(ui, &mut spec.stacked, "Stacking").changed();
                 }
                 ui.add_space(10.0);
-                label_medium(ui, "Data", 14.0, TEXT);
+                label_medium(ui, "Data", 14.0, TEXT());
                 ui.add_space(4.0);
                 changed |= grid(ui, spec);
             } else {
@@ -220,7 +220,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, spec: &mut ChartSpec, tab: &mut 
                         changed = true;
                     }
                     let fams: Vec<String> = crate::fonts::FAMILIES.iter().map(|s| s.to_string()).collect();
-                    label(ui, "Font", 12.0, TEXT3);
+                    label(ui, "Font", 12.0, TEXT3());
                     if let Some(i) = select(ui, Id::unique("c_font"), &spec.font, &fams, 220.0) {
                         spec.font = fams[i].clone();
                         changed = true;
@@ -231,21 +231,21 @@ pub fn show(app: &mut App, ctx: &egui::Context, spec: &mut ChartSpec, tab: &mut 
                     }
                 });
                 ui.collapsing(egui::RichText::new("Chart & axis titles").font(ui_font_medium(14.0)), |ui| {
-                    label(ui, "Title text", 12.0, TEXT3);
+                    label(ui, "Title text", 12.0, TEXT3());
                     changed |= text_field(ui, &mut spec.title, 300.0, "Chart title").changed();
-                    label(ui, "Subtitle", 12.0, TEXT3);
+                    label(ui, "Subtitle", 12.0, TEXT3());
                     changed |= text_field(ui, &mut spec.subtitle, 300.0, "Subtitle").changed();
                     ui.horizontal(|ui| {
-                        label(ui, "Size", 12.0, TEXT3);
+                        label(ui, "Size", 12.0, TEXT3());
                         changed |= ui.add(egui::DragValue::new(&mut spec.title_size).range(8.0..=36.0)).changed();
                         changed |= checkbox(ui, &mut spec.title_bold, "Bold").changed();
                         changed |= checkbox(ui, &mut spec.title_italic, "Italic").changed();
                     });
                     changed |= color_row(ui, Id::unique("c_title"), "Title color", &mut spec.title_color);
                     if spec.kind != ChartKind::Pie {
-                        label(ui, "Horizontal axis title", 12.0, TEXT3);
+                        label(ui, "Horizontal axis title", 12.0, TEXT3());
                         changed |= text_field(ui, &mut spec.x_title, 300.0, "").changed();
-                        label(ui, "Vertical axis title", 12.0, TEXT3);
+                        label(ui, "Vertical axis title", 12.0, TEXT3());
                         changed |= text_field(ui, &mut spec.y_title, 300.0, "").changed();
                     }
                 });
@@ -254,7 +254,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, spec: &mut ChartSpec, tab: &mut 
                         let holes = [0.0f32, 0.25, 0.5, 0.75];
                         let names: Vec<String> = ["None", "25%", "50%", "75%"].iter().map(|s| s.to_string()).collect();
                         let cur = holes.iter().position(|h| (h - spec.donut).abs() < 0.01).unwrap_or(0);
-                        label(ui, "Donut hole", 12.0, TEXT3);
+                        label(ui, "Donut hole", 12.0, TEXT3());
                         if let Some(i) = select(ui, Id::unique("c_donut"), &names[cur], &names, 200.0) {
                             spec.donut = holes[i];
                             changed = true;
@@ -262,7 +262,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, spec: &mut ChartSpec, tab: &mut 
                         let labels = [PieLabel::None, PieLabel::Label, PieLabel::Value, PieLabel::Percentage, PieLabel::ValueAndPercentage];
                         let lnames: Vec<String> = ["None", "Label", "Value", "Percentage", "Value and percentage"].iter().map(|s| s.to_string()).collect();
                         let cur = labels.iter().position(|l| *l == spec.pie_label).unwrap_or(3);
-                        label(ui, "Slice label", 12.0, TEXT3);
+                        label(ui, "Slice label", 12.0, TEXT3());
                         if let Some(i) = select(ui, Id::unique("c_plabel"), &lnames[cur], &lnames, 200.0) {
                             spec.pie_label = labels[i];
                             changed = true;
@@ -281,7 +281,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, spec: &mut ChartSpec, tab: &mut 
                             }
                             let mut d = spec.slice_distance[i] * 100.0;
                             ui.horizontal(|ui| {
-                                label(ui, "Distance from center", 12.0, TEXT3);
+                                label(ui, "Distance from center", 12.0, TEXT3());
                                 if ui.add(egui::Slider::new(&mut d, 0.0..=50.0).show_value(false)).changed() {
                                     spec.slice_distance[i] = d / 100.0;
                                     changed = true;

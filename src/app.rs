@@ -85,7 +85,8 @@ pub enum Dialog {
     AltText { title: String, desc: String },
     Borders { top: bool, bottom: bool, left: bool, right: bool, width: String, color: Rgb, bg: Option<Rgb>, pad: String },
     Rename { text: String },
-    SpellCheck { word: Option<(Pos, Pos, String)>, sugg: Vec<String> },
+    /// `grammar`: the sentence, when the issue is a grammar suggestion rather than a spelling.
+    SpellCheck { word: Option<(Pos, Pos, String)>, sugg: Vec<String>, grammar: Option<String> },
     ConfirmClose { then: crate::filepick::AfterSave },
     Message { title: String, body: String },
     Columns { n: usize, gap: String },
@@ -166,6 +167,12 @@ pub struct UiState {
     pub title_edit: Option<String>,
     pub toast: Option<(String, f64)>,
     pub ctx_menu: Option<(Pos2, Option<(Pos, Pos, String)>)>,
+    /// grammar suggestion under the right-click: (paragraph position, mark)
+    pub ctx_grammar: Option<(Pos, crate::ai::Mark)>,
+    /// the menu shows only the spelling/grammar fix (double-click, Alt+Down)
+    pub ctx_fix_only: bool,
+    /// keyboard-highlighted fix row in the menu
+    pub ctx_key: Option<usize>,
     pub full_screen: bool,
     pub menus_hidden: bool,
     pub link_edit: Option<LinkEdit>,
@@ -202,6 +209,7 @@ pub struct App {
     pub tex: TexCache,
     pub view: View,
     pub spell: Spell,
+    pub assist: crate::ai::Assist,
     pub ui: UiState,
     pub clip: Option<Clip>,
     pub canvas_id: Id,
@@ -220,9 +228,11 @@ pub fn now(ctx: &egui::Context) -> f64 {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>) -> App {
         crate::fonts::install(&cc.egui_ctx);
-        crate::theme::apply_style(&cc.egui_ctx);
         let settings = Settings::load();
+        crate::theme::set_dark(settings.dark_mode);
+        crate::theme::apply_style(&cc.egui_ctx);
         let spell = Spell::new(settings.personal_dict.clone());
+        let assist = crate::ai::Assist::new(settings.ai_any());
         let author = settings.author.clone();
         let mut app = App {
             screen: Screen::Home,
@@ -232,6 +242,7 @@ impl App {
             tex: TexCache::default(),
             view: View::default(),
             spell,
+            assist,
             ui: UiState::default(),
             clip: None,
             canvas_id: Id::unique("wt_canvas"),
@@ -495,7 +506,7 @@ impl App {
             OpenLink => ed.caret_link().is_some(),
             RemoveLink => ed.caret_link().is_some() && !ro,
             Columns(_) => !ro,
-            _ => !ro || matches!(a, New | NewFromTemplate | Open | MakeCopy | Download(_) | EmailAttachment | CopyFilePath | ShowInFolder | Print | Home | ModeEditing | ModeSuggesting | ModeViewing | ToggleOutline | TogglePrintLayout | ToggleRuler | ToggleNonPrinting | FullScreen | Zoom(_) | WordCount | Shortcuts | About | SearchMenus | Find | Copy | SelectAll | DocDetails | Preferences | ShowComments | ToggleEquationToolbar | CopyFormat | FindNext | FindPrev),
+            _ => !ro || matches!(a, New | NewFromTemplate | Open | MakeCopy | Download(_) | EmailAttachment | CopyFilePath | ShowInFolder | Print | Home | ModeEditing | ModeSuggesting | ModeViewing | ToggleOutline | TogglePrintLayout | ToggleRuler | ToggleNonPrinting | ToggleDarkMode | FullScreen | Zoom(_) | WordCount | Shortcuts | About | SearchMenus | Find | Copy | SelectAll | DocDetails | Preferences | ShowComments | ToggleEquationToolbar | CopyFormat | FindNext | FindPrev),
         }
     }
 
@@ -510,8 +521,10 @@ impl App {
             TogglePrintLayout => !ed.doc.pageless,
             ToggleRuler => self.settings.show_ruler,
             ToggleNonPrinting => self.nonprinting(),
+            ToggleDarkMode => self.settings.dark_mode,
             ToggleEquationToolbar => self.settings.show_equation_toolbar,
             ToggleSpellUnderline => self.settings.spell_underline,
+            ToggleGrammarUnderline => self.settings.ai_grammar,
             FullScreen => self.ui.full_screen,
             KeepWithNext => ed.cur_para().and_then(|p| p.props.keep_with_next).unwrap_or(false),
             PinHeader => ed.cur_cell().and_then(|(b, _, _)| ed.table(ed.sel.head.story, b)).map(|t| t.pinned_header_rows > 0).unwrap_or(false),
@@ -649,6 +662,12 @@ impl App {
                 self.settings.save();
             }
             ToggleNonPrinting => self.ui.nonprinting = !self.ui.nonprinting,
+            ToggleDarkMode => {
+                self.settings.dark_mode = !self.settings.dark_mode;
+                self.settings.save();
+                crate::theme::set_dark(self.settings.dark_mode);
+                crate::theme::apply_style(ctx);
+            }
             ToggleEquationToolbar => {
                 self.settings.show_equation_toolbar = !self.settings.show_equation_toolbar;
                 self.settings.save();
@@ -895,6 +914,13 @@ impl App {
             ToggleSpellUnderline => {
                 self.settings.spell_underline = !self.settings.spell_underline;
                 self.settings.save();
+            }
+            ToggleGrammarUnderline => {
+                self.settings.ai_grammar = !self.settings.ai_grammar;
+                self.settings.save();
+                if self.settings.ai_grammar {
+                    self.assist.lm.load();
+                }
             }
             WordCount => self.ui.dialog = Some(Dialog::WordCount),
             Citations => self.ui.side = Some(Side::Citations { form: None, editing: None }),
@@ -1403,6 +1429,7 @@ impl App {
     }
 
     pub fn next_spelling(&mut self) {
+        crate::ai::refresh_marks(self);
         // find the next misspelled word after the caret
         let ed = &self.ed;
         let start = ed.sel.end();
@@ -1411,11 +1438,13 @@ impl App {
         let first = all.iter().position(|(s, p)| *s == start.story && *p >= start.p).unwrap_or(0);
         let mut found = None;
         'outer: for pass in 0..2 {
-            let range = if pass == 0 { first..all.len() } else { 0..first.min(all.len()) };
+            let range = if pass == 0 { first..all.len() } else { 0..(first + 1).min(all.len()) };
             for (story, pi) in &all[range] {
                 let (story, pi) = (*story, pi);
                 let Some(p) = para_in(ed.blocks(story), *pi) else { continue };
                 let chars: Vec<char> = p.raw_text().chars().collect();
+                let skip_before = |a: usize| pass == 0 && story == start.story && *pi == start.p && a < start.off;
+                let mut spelling = None;
                 let mut i = 0;
                 while i < chars.len() {
                     if chars[i].is_alphabetic() {
@@ -1423,28 +1452,48 @@ impl App {
                         while i < chars.len() && (chars[i].is_alphabetic() || chars[i] == '\'' || chars[i] == '\u{2019}') {
                             i += 1;
                         }
-                        if pass == 0 && story == start.story && *pi == start.p && a < start.off {
+                        if skip_before(a) {
                             continue;
                         }
                         let w: String = chars[a..i].iter().collect();
                         if self.spell.misspelled(&w) {
-                            found = Some((Pos { story, p: *pi, off: a }, Pos { story, p: *pi, off: i }, w));
-                            break 'outer;
+                            spelling = Some((a, i, w));
+                            break;
                         }
                     } else {
                         i += 1;
                     }
                 }
+                // a grammar suggestion earlier in the paragraph comes first
+                let grammar = self.assist.marks.get(&(story, *pi)).and_then(|ms| ms.iter().filter(|m| !skip_before(m.a)).min_by_key(|m| m.a)).cloned();
+                match (spelling, grammar) {
+                    (Some((a, _, _)), Some(m)) if m.a < a => {
+                        found = Some((Pos { story, p: *pi, off: m.a }, Pos { story, p: *pi, off: m.b }, m.orig.clone(), Some(m)));
+                        break 'outer;
+                    }
+                    (Some((a, b, w)), _) => {
+                        found = Some((Pos { story, p: *pi, off: a }, Pos { story, p: *pi, off: b }, w, None));
+                        break 'outer;
+                    }
+                    (None, Some(m)) => {
+                        found = Some((Pos { story, p: *pi, off: m.a }, Pos { story, p: *pi, off: m.b }, m.orig.clone(), Some(m)));
+                        break 'outer;
+                    }
+                    (None, None) => {}
+                }
             }
         }
         match found {
-            Some((a, b, w)) => {
-                let sugg = self.spell.suggest(&w);
+            Some((a, b, w, mark)) => {
+                let (sugg, grammar) = match mark {
+                    Some(m) => (vec![m.with], Some(m.sentence)),
+                    None => (self.spell.suggest(&w), None),
+                };
                 self.ed.sel = Selection { anchor: a, head: b };
                 self.ed.want_scroll = true;
-                self.ui.dialog = Some(Dialog::SpellCheck { word: Some((a, b, w)), sugg });
+                self.ui.dialog = Some(Dialog::SpellCheck { word: Some((a, b, w)), sugg, grammar });
             }
-            None => self.ui.dialog = Some(Dialog::SpellCheck { word: None, sugg: vec![] }),
+            None => self.ui.dialog = Some(Dialog::SpellCheck { word: None, sugg: vec![], grammar: None }),
         }
     }
 

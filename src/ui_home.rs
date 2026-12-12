@@ -53,7 +53,7 @@ fn paint_thumb(app: &mut App, ui: &Ui, rect: Rect, thumb: &Thumb) {
     let view = View { origin: rect.min, scale, tops: vec![0.0], lefts: vec![0.0], total: rect.size() };
     let painter = ui.painter_at(rect);
     let mut no_spell = |_: &str| false;
-    let mut opts = PaintOpts { focused: false, caret_on: false, nonprinting: false, spell: &mut no_spell, hf_mode: false, drag_image: None };
+    let mut opts = PaintOpts { focused: false, caret_on: false, nonprinting: false, spell: &mut no_spell, hf_mode: false, drag_image: None, grammar: None, ghost: None };
     // only the first page: clip to the card
     paint_doc(ui, &painter, &thumb.ed, &view, rect, &mut app.tex, &mut opts);
 }
@@ -69,7 +69,7 @@ pub fn template_card(app: &mut App, ui: &mut Ui, i: usize, w: f32) -> egui::Resp
     let h = w * TPL_H / TPL_W;
     let (r, resp) = ui.allocate_exact_size(vec2(w, h + TPL_LABEL_H), Sense::click());
     let card = Rect::from_min_size(r.min, vec2(w, h));
-    ui.painter().rect_filled(card, 0.0, Color32::WHITE);
+    ui.painter().rect_filled(card, 0.0, doc_color(Color32::WHITE));
     let mut budget = 2usize;
     let budget_id = Id::unique("thumb_budget");
     let frame = ctx.cumulative_frame_nr();
@@ -82,8 +82,8 @@ pub fn template_card(app: &mut App, ui: &mut Ui, i: usize, w: f32) -> egui::Resp
     card_border(ui, card, resp.hovered());
     let tpl = &crate::templates::TEMPLATES[i];
     let lp = ui.painter().with_clip_rect(Rect::from_min_max(pos2(card.left(), card.bottom()), pos2(card.right() + 4.0, r.bottom())));
-    lp.text(pos2(card.left() + 4.0, card.bottom() + 18.0), Align2::LEFT_CENTER, tpl.name, ui_font_medium(14.0), TEXT);
-    lp.text(pos2(card.left() + 4.0, card.bottom() + 38.0), Align2::LEFT_CENTER, tpl.variant, ui_font(14.0), TEXT3);
+    lp.text(pos2(card.left() + 4.0, card.bottom() + 18.0), Align2::LEFT_CENTER, tpl.name, ui_font_medium(14.0), TEXT());
+    lp.text(pos2(card.left() + 4.0, card.bottom() + 38.0), Align2::LEFT_CENTER, tpl.variant, ui_font(14.0), TEXT3());
     if resp.hovered() {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -92,7 +92,7 @@ pub fn template_card(app: &mut App, ui: &mut Ui, i: usize, w: f32) -> egui::Resp
 
 /// Docs-style tile border: hairline grey, brand-coloured when hovered.
 fn card_border(ui: &Ui, card: Rect, hovered: bool) {
-    ui.painter().rect_stroke(card, 1.0, Stroke::new(1.0, if hovered { ACCENT } else { PAGE_BORDER }), StrokeKind::Inside);
+    ui.painter().rect_stroke(card, 1.0, Stroke::new(1.0, if hovered { ACCENT() } else { PAGE_BORDER() }), StrokeKind::Inside);
 }
 
 fn fmt_opened(ts: i64) -> String {
@@ -124,9 +124,9 @@ fn circle_button(ui: &mut Ui, id: Id, center: egui::Pos2, d: f32, icon_name: &st
     let r = Rect::from_center_size(center, vec2(d, d));
     let resp = ui.interact(r, id, Sense::click());
     if resp.hovered() {
-        ui.painter().circle_filled(center, d / 2.0, HOVER);
+        ui.painter().circle_filled(center, d / 2.0, HOVER());
     }
-    paint_icon(ui, center, icon_name, 24.0, TEXT2);
+    paint_icon(ui, center, icon_name, 24.0, TEXT2());
     tooltip_gc(ui, &resp);
     if !tip.is_empty() {
         tooltip(ui, &resp, tip);
@@ -174,10 +174,10 @@ fn home_grid(body_w: f32) -> HomeGrid {
 pub fn show(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let full = ui.max_rect();
-    ui.painter().rect_filled(full, 0.0, Color32::WHITE);
+    ui.painter().rect_filled(full, 0.0, SURFACE());
     let mut menu: Option<HomeMenu> = ctx.data(|d| d.get_temp(home_menu_id()));
     let narrow = full.width() < 640.0;
-    // ---- top bar (Docs: 70 tall, hamburger, logo + wordmark, centred search, avatar)
+    // ---- top bar (70 tall: hamburger, logo + wordmark, centred search)
     let bar = Rect::from_min_size(full.min, vec2(full.width(), 70.0));
     let cy = bar.top() + 36.0;
     if circle_button(ui, Id::unique("home_hamburger"), pos2(bar.left() + 34.0, cy), 48.0, "menu", "Main menu").clicked() {
@@ -186,32 +186,20 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let lr = Rect::from_center_size(pos2(bar.left() + 82.0, cy), vec2(40.0, 40.0));
     crate::logo::paint(ui.painter(), lr);
     if !narrow {
-        ui.painter().text(pos2(bar.left() + 110.0, cy), Align2::LEFT_CENTER, "WayType", ui_font(22.0), TEXT2);
+        ui.painter().text(pos2(bar.left() + 110.0, cy), Align2::LEFT_CENTER, "WayType", ui_font(22.0), TEXT2());
     }
-    let avatar_c = pos2(bar.right() - 47.0, cy);
+    let bar_right = bar.right() - 20.0;
     let s_left = if narrow { lr.right() + 12.0 } else { (bar.left() + 250.0).max(bar.center().x - 358.0) };
-    let s_right = (if narrow { avatar_c.x - 28.0 } else { (bar.center().x + 358.0).min(avatar_c.x - 60.0) }).max(s_left + 48.0);
+    let s_right = (if narrow { bar_right } else { (bar.center().x + 358.0).min(bar_right) }).max(s_left + 48.0);
     let sr = Rect::from_min_max(pos2(s_left, cy - 24.0), pos2(s_right, cy + 24.0));
-    ui.painter().rect_filled(sr, CornerRadius::same(24), TOOLBAR_BG);
-    paint_icon(ui, pos2(sr.left() + 26.0, sr.center().y), "search", 24.0, TEXT2);
+    ui.painter().rect_filled(sr, CornerRadius::same(24), TOOLBAR_BG());
+    paint_icon(ui, pos2(sr.left() + 26.0, sr.center().y), "search", 24.0, TEXT2());
     let sid = Id::unique("home_search");
     let mut q: String = ctx.data(|d| d.get_temp(sid)).unwrap_or_default();
     if sr.width() > 90.0 {
-        ui.put(Rect::from_min_max(pos2(sr.left() + 52.0, sr.top() + 8.0), pos2(sr.right() - 20.0, sr.bottom() - 8.0)), egui::TextEdit::singleline(&mut q).hint_text(egui::RichText::new("Search").font(ui_font(16.0)).color(TEXT3)).font(ui_font(16.0)).frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER));
+        ui.put(Rect::from_min_max(pos2(sr.left() + 52.0, sr.top() + 8.0), pos2(sr.right() - 20.0, sr.bottom() - 8.0)), egui::TextEdit::singleline(&mut q).hint_text(egui::RichText::new("Search").font(ui_font(16.0)).color(TEXT3())).font(ui_font(16.0)).frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER));
     }
     ctx.data_mut(|d| d.insert_temp(sid, q.clone()));
-    let ar = Rect::from_center_size(avatar_c, vec2(40.0, 40.0));
-    let aresp = ui.interact(ar, Id::unique("home_avatar"), Sense::click());
-    if aresp.hovered() {
-        ui.painter().circle_filled(avatar_c, 20.0, HOVER);
-    }
-    ui.painter().circle_filled(avatar_c, 16.0, Color32::from_rgb(0x2E, 0x7D, 0x6B));
-    ui.painter().text(avatar_c, Align2::CENTER_CENTER, app.settings.author.chars().next().unwrap_or('W').to_uppercase().to_string(), ui_font_medium(16.0), Color32::WHITE);
-    tooltip_gc(ui, &aresp);
-    tooltip(ui, &aresp, &app.settings.author);
-    if aresp.clicked() {
-        app.ui.dialog = Some(Dialog::Preferences { tab: 0 });
-    }
 
     let body = Rect::from_min_max(pos2(full.left(), bar.bottom()), full.max);
     let g = home_grid(body.width());
@@ -225,8 +213,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         // ---- start a new document (Docs band: 312 tall, #F1F3F4)
         if !app.settings.home_hide_templates {
             let (strip, _) = ui.allocate_exact_size(vec2(body.width(), 312.0 - TPL_H + g.tpl_w * TPL_H / TPL_W), Sense::hover());
-            ui.painter().rect_filled(strip, 0.0, Color32::from_rgb(0xF1, 0xF3, 0xF4));
-            ui.painter().text(pos2(left + 6.0, strip.top() + 28.0), Align2::LEFT_CENTER, "Start a new document", ui_font(16.0), TEXT);
+            ui.painter().rect_filled(strip, 0.0, themed(Color32::from_rgb(0xF1, 0xF3, 0xF4), Color32::from_rgb(0x1E, 0x1E, 0x24)));
+            ui.painter().text(pos2(left + 6.0, strip.top() + 28.0), Align2::LEFT_CENTER, "Start a new document", ui_font(16.0), TEXT());
             // template gallery button + overflow menu
             let kc = pos2(if g.tpl_cols >= 3 { right - 28.0 } else { body.right() - 44.0 }, strip.top() + 28.0);
             let k = circle_button(ui, Id::unique("tpl_more"), kc, 40.0, "more_vert", "More actions");
@@ -238,10 +226,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             if gr.left() > left + 190.0 {
                 let gresp = ui.interact(gr, Id::unique("tpl_gallery"), Sense::click());
                 if gresp.hovered() {
-                    ui.painter().rect_filled(gr, 4.0, HOVER);
+                    ui.painter().rect_filled(gr, 4.0, HOVER());
                 }
-                ui.painter().text(pos2(gr.left() + 10.0, gr.center().y), Align2::LEFT_CENTER, "Template gallery", ui_font_medium(14.0), TEXT2);
-                paint_icon(ui, pos2(gr.right() - 20.0, gr.center().y), "unfold_more", 20.0, TEXT2);
+                ui.painter().text(pos2(gr.left() + 10.0, gr.center().y), Align2::LEFT_CENTER, "Template gallery", ui_font_medium(14.0), TEXT2());
+                paint_icon(ui, pos2(gr.right() - 20.0, gr.center().y), "unfold_more", 20.0, TEXT2());
                 if gresp.clicked() {
                     app.ui.dialog = Some(Dialog::Templates);
                 }
@@ -253,17 +241,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             {
                 let card = Rect::from_min_size(pos2(left, y), vec2(tw, th));
                 let resp = ui.interact(Rect::from_min_size(card.min, vec2(tw, th + TPL_LABEL_H)), Id::unique("blank_card"), Sense::click());
-                ui.painter().rect_filled(card, 0.0, Color32::WHITE);
+                ui.painter().rect_filled(card, 0.0, doc_color(Color32::WHITE));
                 card_border(ui, card, resp.hovered());
-                // the brand's multi-colour plus (Docs: 48 wide, 6 thick)
-                let c = card.center();
-                let arm = 21.0 * tw / TPL_W;
-                let th = 6.0 * tw / TPL_W;
-                ui.painter().rect_filled(Rect::from_center_size(c + vec2(0.0, -arm / 2.0 - th / 4.0), vec2(th, arm)), 1.0, ACCENT);
-                ui.painter().rect_filled(Rect::from_center_size(c + vec2(0.0, arm / 2.0 + th / 4.0), vec2(th, arm)), 1.0, Color32::from_rgb(0xA9, 0xA2, 0xF5));
-                ui.painter().rect_filled(Rect::from_center_size(c + vec2(-arm / 2.0 - th / 4.0, 0.0), vec2(arm, th)), 1.0, Color32::from_rgb(0x2E, 0x7D, 0x6B));
-                ui.painter().rect_filled(Rect::from_center_size(c + vec2(arm / 2.0 + th / 4.0, 0.0), vec2(arm, th)), 1.0, Color32::from_rgb(0xE6, 0x7C, 0x00));
-                ui.painter().text(pos2(card.left() + 4.0, card.bottom() + 18.0), Align2::LEFT_CENTER, "Blank document", ui_font_medium(14.0), TEXT);
+                ui.painter().text(pos2(card.left() + 4.0, card.bottom() + 18.0), Align2::LEFT_CENTER, "Blank document", ui_font_medium(14.0), TEXT());
                 if resp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -285,7 +265,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let (hr, _) = ui.allocate_exact_size(vec2(body.width(), 70.0), Sense::hover());
         let hy = hr.top() + 34.0;
         let rec_left = body.left() + g.rec_left;
-        ui.painter().text(pos2(rec_left, hy), Align2::LEFT_CENTER, "Recent documents", ui_font_medium(16.0), TEXT);
+        ui.painter().text(pos2(rec_left, hy), Align2::LEFT_CENTER, "Recent documents", ui_font_medium(16.0), TEXT());
         let rec_right = rec_left + g.rec_cols as f32 * g.rec_w + (g.rec_cols - 1) as f32 * g.rec_gap;
         let fold = circle_button(ui, Id::unique("home_open"), pos2(rec_right - 21.0, hy), 40.0, "folder_open", "Open file picker");
         if fold.clicked() {
@@ -311,8 +291,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         if recents.is_empty() {
             ui.add_space(40.0);
             let (r, _) = ui.allocate_exact_size(vec2(body.width(), 80.0), Sense::hover());
-            ui.painter().text(pos2(r.center().x, r.top() + 20.0), Align2::CENTER_CENTER, if ql.is_empty() { "No documents yet" } else { "No matching documents" }, ui_font_medium(16.0), TEXT2);
-            ui.painter().text(pos2(r.center().x, r.top() + 46.0), Align2::CENTER_CENTER, "Click + to create a new document, or open one from your computer.", ui_font(14.0), TEXT3);
+            ui.painter().text(pos2(r.center().x, r.top() + 20.0), Align2::CENTER_CENTER, if ql.is_empty() { "No documents yet" } else { "No matching documents" }, ui_font_medium(16.0), TEXT2());
+            ui.painter().text(pos2(r.center().x, r.top() + 46.0), Align2::CENTER_CENTER, "Click + to create a new document, or open one from your computer.", ui_font(14.0), TEXT3());
             return;
         }
         let mut budget = 1usize;
@@ -322,17 +302,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 let (r, resp) = ui.allocate_exact_size(vec2(body.width(), 48.0), Sense::click());
                 let rr = Rect::from_min_max(pos2(rec_left, r.top()), pos2(rec_right, r.bottom()));
                 if resp.hovered() {
-                    ui.painter().rect_filled(rr, CornerRadius::same(24), Color32::from_rgb(0xF1, 0xF3, 0xF4));
+                    ui.painter().rect_filled(rr, CornerRadius::same(24), themed(Color32::from_rgb(0xF1, 0xF3, 0xF4), Color32::from_rgb(0x2E, 0x2E, 0x36)));
                 }
-                paint_icon_filled(ui, pos2(rr.left() + 24.0, rr.center().y), "description", 22.0, ACCENT);
-                ui.painter().with_clip_rect(Rect::from_min_max(rr.min, pos2(rr.left() + w * 0.55, rr.bottom()))).text(pos2(rr.left() + 52.0, rr.center().y), Align2::LEFT_CENTER, &rc.title, ui_font_medium(14.0), TEXT);
+                paint_icon_filled(ui, pos2(rr.left() + 24.0, rr.center().y), "description", 22.0, ACCENT());
+                ui.painter().with_clip_rect(Rect::from_min_max(rr.min, pos2(rr.left() + w * 0.55, rr.bottom()))).text(pos2(rr.left() + 52.0, rr.center().y), Align2::LEFT_CENTER, &rc.title, ui_font_medium(14.0), TEXT());
                 if rc.starred {
                     paint_icon_filled(ui, pos2(rr.left() + w * 0.55, rr.center().y), "star", 16.0, Color32::from_rgb(0xF4, 0xB4, 0x00));
                 }
                 if w > 560.0 {
-                    ui.painter().with_clip_rect(Rect::from_min_max(pos2(rr.left() + w * 0.6, rr.top()), pos2(rr.right() - 150.0, rr.bottom()))).text(pos2(rr.left() + w * 0.6, rr.center().y), Align2::LEFT_CENTER, rc.path.parent().map(|p| p.display().to_string()).unwrap_or_default(), ui_font(13.0), TEXT3);
+                    ui.painter().with_clip_rect(Rect::from_min_max(pos2(rr.left() + w * 0.6, rr.top()), pos2(rr.right() - 150.0, rr.bottom()))).text(pos2(rr.left() + w * 0.6, rr.center().y), Align2::LEFT_CENTER, rc.path.parent().map(|p| p.display().to_string()).unwrap_or_default(), ui_font(13.0), TEXT3());
                 }
-                ui.painter().text(pos2(rr.right() - 56.0, rr.center().y), Align2::RIGHT_CENTER, fmt_opened(rc.opened), ui_font(13.0), TEXT3);
+                ui.painter().text(pos2(rr.right() - 56.0, rr.center().y), Align2::RIGHT_CENTER, fmt_opened(rc.opened), ui_font(13.0), TEXT3());
                 let k = circle_button(ui, Id::unique(("recent_more_l", rc.path.clone())), pos2(rr.right() - 24.0, rr.center().y), 40.0, "more_vert", "");
                 if k.clicked() {
                     menu = Some(HomeMenu::Card(rc.path.clone(), k.rect));
@@ -351,7 +331,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 for (k, rc) in chunk.iter().enumerate() {
                     let cr = Rect::from_min_size(pos2(rec_left + k as f32 * (g.rec_w + g.rec_gap), rowr.top()), vec2(g.rec_w, card_h));
                     let resp = ui.interact(cr, Id::unique(("recent", rc.path.clone())), Sense::click());
-                    ui.painter().rect_filled(cr, 6.0, Color32::WHITE);
+                    ui.painter().rect_filled(cr, 6.0, SURFACE());
                     let tr = Rect::from_min_max(cr.min, pos2(cr.right(), cr.top() + thumb_h));
                     let path = rc.path.clone();
                     if let Some(th) = thumb_for(app, &ctx, path.clone(), &mut budget, || crate::io::open(&path).ok()) {
@@ -361,17 +341,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         let pr = Rect::from_min_size(inner.min, vec2(inner.width(), inner.width() * 11.0 / 8.5));
                         paint_thumb(app, &cu, pr.intersect(inner).union(pr), &th);
                     }
-                    ui.painter().line_segment([pos2(cr.left(), tr.bottom()), pos2(cr.right(), tr.bottom())], Stroke::new(1.0, PAGE_BORDER));
-                    ui.painter().rect_stroke(cr, 6.0, Stroke::new(1.0, if resp.hovered() { ACCENT } else { PAGE_BORDER }), StrokeKind::Inside);
-                    ui.painter().with_clip_rect(Rect::from_min_max(cr.min, pos2(cr.right() - 12.0, cr.bottom()))).text(pos2(cr.left() + 18.0, tr.bottom() + 25.0), Align2::LEFT_CENTER, &rc.title, ui_font_medium(14.0), TEXT);
+                    ui.painter().line_segment([pos2(cr.left(), tr.bottom()), pos2(cr.right(), tr.bottom())], Stroke::new(1.0, PAGE_BORDER()));
+                    ui.painter().rect_stroke(cr, 6.0, Stroke::new(1.0, if resp.hovered() { ACCENT() } else { PAGE_BORDER() }), StrokeKind::Inside);
+                    ui.painter().with_clip_rect(Rect::from_min_max(cr.min, pos2(cr.right() - 12.0, cr.bottom()))).text(pos2(cr.left() + 18.0, tr.bottom() + 25.0), Align2::LEFT_CENTER, &rc.title, ui_font_medium(14.0), TEXT());
                     let sy = tr.bottom() + 50.0;
-                    paint_icon_filled(ui, pos2(cr.left() + 27.0, sy), "description", 20.0, ACCENT);
+                    paint_icon_filled(ui, pos2(cr.left() + 27.0, sy), "description", 20.0, ACCENT());
                     let mut tx = cr.left() + 46.0;
                     if rc.starred {
                         paint_icon_filled(ui, pos2(tx + 6.0, sy), "star", 14.0, Color32::from_rgb(0xF4, 0xB4, 0x00));
                         tx += 18.0;
                     }
-                    ui.painter().text(pos2(tx, sy), Align2::LEFT_CENTER, format!("Opened {}", fmt_opened(rc.opened)), ui_font(14.0), TEXT3);
+                    ui.painter().text(pos2(tx, sy), Align2::LEFT_CENTER, format!("Opened {}", fmt_opened(rc.opened)), ui_font(14.0), TEXT3());
                     let kb = circle_button(ui, Id::unique(("recent_more", rc.path.clone())), pos2(cr.right() - 24.0, sy), 36.0, "more_vert", "");
                     if resp.hovered() && !kb.hovered() {
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -399,32 +379,36 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             egui::Area::new(Id::unique("home_drawer")).order(egui::Order::Foreground).fixed_pos(dr.min).show(&ctx, |ui| {
                 ui.set_min_size(dr.size());
                 shadow(ui.painter(), dr, 0.0);
-                ui.painter().rect_filled(dr, 0.0, Color32::WHITE);
+                ui.painter().rect_filled(dr, 0.0, SURFACE());
                 let lr = Rect::from_center_size(pos2(dr.left() + 40.0, dr.top() + 36.0), vec2(40.0, 40.0));
                 crate::logo::paint(ui.painter(), lr);
-                ui.painter().text(pos2(dr.left() + 72.0, dr.top() + 36.0), Align2::LEFT_CENTER, "WayType", ui_font(22.0), TEXT2);
+                ui.painter().text(pos2(dr.left() + 72.0, dr.top() + 36.0), Align2::LEFT_CENTER, "WayType", ui_font(22.0), TEXT2());
                 ui.allocate_exact_size(vec2(dr.width(), 76.0), Sense::hover());
                 let w = dr.width();
                 let item = |ui: &mut Ui, icon_name: &str, label: &str, active: bool| -> bool {
                     let (r, resp) = ui.allocate_exact_size(vec2(w, 48.0), Sense::click());
                     let pill = Rect::from_min_max(pos2(r.left(), r.top()), pos2(r.right() - 12.0, r.bottom()));
                     if active {
-                        ui.painter().rect_filled(pill, CornerRadius { nw: 0, sw: 0, ne: 24, se: 24 }, Color32::from_rgb(0xE8, 0xE6, 0xFB));
+                        ui.painter().rect_filled(pill, CornerRadius { nw: 0, sw: 0, ne: 24, se: 24 }, ACCENT_SOFT());
                     } else if resp.hovered() {
-                        ui.painter().rect_filled(pill, CornerRadius { nw: 0, sw: 0, ne: 24, se: 24 }, HOVER);
+                        ui.painter().rect_filled(pill, CornerRadius { nw: 0, sw: 0, ne: 24, se: 24 }, HOVER());
                     }
-                    paint_icon(ui, pos2(r.left() + 36.0, r.center().y), icon_name, 22.0, if active { ACCENT } else { TEXT2 });
-                    ui.painter().text(pos2(r.left() + 72.0, r.center().y), Align2::LEFT_CENTER, label, ui_font_medium(14.0), if active { ACCENT_DARK } else { TEXT });
+                    paint_icon(ui, pos2(r.left() + 36.0, r.center().y), icon_name, 22.0, if active { ACCENT() } else { TEXT2() });
+                    ui.painter().text(pos2(r.left() + 72.0, r.center().y), Align2::LEFT_CENTER, label, ui_font_medium(14.0), if active { ACCENT_DARK() } else { TEXT() });
                     resp.clicked()
                 };
                 if item(ui, "description", "Documents", true) {
                     close = true;
                 }
                 let (sr, _) = ui.allocate_exact_size(vec2(w, 17.0), Sense::hover());
-                ui.painter().line_segment([pos2(sr.left(), sr.center().y), pos2(sr.right(), sr.center().y)], Stroke::new(1.0, LIGHT_DIVIDER));
+                ui.painter().line_segment([pos2(sr.left(), sr.center().y), pos2(sr.right(), sr.center().y)], Stroke::new(1.0, LIGHT_DIVIDER()));
                 if item(ui, "folder_open", "Open a file", false) {
                     close = true;
                     app.open_dialog(&ctx);
+                }
+                let dark = app.settings.dark_mode;
+                if item(ui, if dark { "light_mode" } else { "dark_mode" }, if dark { "Light mode" } else { "Dark mode" }, false) {
+                    app.run(&ctx, crate::actions::Action::ToggleDarkMode);
                 }
                 if item(ui, "settings", "Settings", false) {
                     close = true;
@@ -519,20 +503,20 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         }
         None => d.remove::<HomeMenu>(home_menu_id()),
     });
-    // templates hidden: Docs' floating "create" button
-    if app.settings.home_hide_templates {
+    // floating "create" button
+    {
         let c = pos2(full.right() - 56.0, full.bottom() - 56.0);
         let r = Rect::from_center_size(c, vec2(56.0, 56.0));
         let resp = ui.interact(r, Id::unique("home_fab"), Sense::click());
         shadow(ui.painter(), r, 16.0);
-        ui.painter().rect_filled(r, 16.0, if resp.hovered() { Color32::from_rgb(0xE8, 0xE6, 0xFB) } else { Color32::WHITE });
-        paint_icon(ui, c, "add", 30.0, ACCENT);
+        ui.painter().rect_filled(r, 16.0, if resp.hovered() { ACCENT_SOFT() } else { SURFACE() });
+        paint_icon(ui, c, "add", 30.0, ACCENT());
         tooltip_gc(ui, &resp);
         tooltip(ui, &resp, "Create new document");
         if resp.clicked() {
             action_new = Some(Document::new());
         }
-        if resp.secondary_clicked() {
+        if resp.secondary_clicked() && app.settings.home_hide_templates {
             app.settings.home_hide_templates = false;
             app.settings.save();
         }

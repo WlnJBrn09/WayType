@@ -92,10 +92,10 @@ pub fn show(app: &mut App, ctx: &egui::Context, ds: &mut DrawState) -> Option<bo
         ui.set_max_size(size);
         let p = ui.painter().clone();
         shadow(&p, rect, 8.0);
-        p.rect_filled(rect, 8.0, Color32::WHITE);
+        p.rect_filled(rect, 8.0, SURFACE());
         // title row
         let tr = Rect::from_min_size(rect.min, vec2(size.x, 56.0));
-        p.text(pos2(tr.left() + 24.0, tr.center().y), Align2::LEFT_CENTER, "Drawing", ui_font(20.0), TEXT);
+        p.text(pos2(tr.left() + 24.0, tr.center().y), Align2::LEFT_CENTER, "Drawing", ui_font(20.0), TEXT());
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(tr.right() - 260.0, tr.top() + 10.0), pos2(tr.right() - 20.0, tr.bottom() - 10.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
         if pill_button(&mut child, "Save and close", true, true).clicked() {
             result = Some(true);
@@ -105,7 +105,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, ds: &mut DrawState) -> Option<bo
         }
         // toolbar
         let bar = Rect::from_min_size(pos2(rect.left() + 16.0, tr.bottom()), vec2(size.x - 32.0, 40.0));
-        p.rect_filled(bar, 20.0, TOOLBAR_BG);
+        p.rect_filled(bar, 20.0, TOOLBAR_BG());
         let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(12.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
         tb.spacing_mut().item_spacing = vec2(2.0, 0.0);
         if icon_button(&mut tb, "undo", "Undo (Ctrl+Z)", false, !ds.undo.is_empty()).clicked() {
@@ -209,10 +209,10 @@ pub fn show(app: &mut App, ctx: &egui::Context, ds: &mut DrawState) -> Option<bo
                         for w in [1.0f32, 2.0, 3.0, 4.0, 8.0, 12.0] {
                             let (r, resp) = ui.allocate_exact_size(vec2(160.0, 28.0), Sense::click());
                             if resp.hovered() {
-                                ui.painter().rect_filled(r, 0.0, HOVER);
+                                ui.painter().rect_filled(r, 0.0, HOVER());
                             }
-                            ui.painter().text(pos2(r.left() + 16.0, r.center().y), Align2::LEFT_CENTER, format!("{w} px"), ui_font(13.0), TEXT);
-                            ui.painter().line_segment([pos2(r.left() + 64.0, r.center().y), pos2(r.right() - 12.0, r.center().y)], Stroke::new(w, TEXT));
+                            ui.painter().text(pos2(r.left() + 16.0, r.center().y), Align2::LEFT_CENTER, format!("{w} px"), ui_font(13.0), TEXT());
+                            ui.painter().line_segment([pos2(r.left() + 64.0, r.center().y), pos2(r.right() - 12.0, r.center().y)], Stroke::new(w, TEXT()));
                             if resp.clicked() {
                                 weight = Some(w);
                             }
@@ -221,9 +221,9 @@ pub fn show(app: &mut App, ctx: &egui::Context, ds: &mut DrawState) -> Option<bo
                     }
                     let (r, resp) = ui.allocate_exact_size(vec2(230.0, 28.0), Sense::click());
                     if resp.hovered() {
-                        ui.painter().rect_filled(r, 0.0, HOVER);
+                        ui.painter().rect_filled(r, 0.0, HOVER());
                     }
-                    ui.painter().text(pos2(r.left() + 16.0, r.center().y), Align2::LEFT_CENTER, "Transparent", ui_font(13.0), TEXT);
+                    ui.painter().text(pos2(r.left() + 16.0, r.center().y), Align2::LEFT_CENTER, "Transparent", ui_font(13.0), TEXT());
                     if resp.clicked() {
                         pick = Some(None);
                     }
@@ -234,7 +234,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, ds: &mut DrawState) -> Option<bo
                             let resp = ui.interact(cr, Id::unique(("dpal", ri, ci)), Sense::click());
                             ui.painter().circle_filled(cr.center(), 8.5, to_c32(rgb_u32(*c)));
                             if *c == 0xFFFFFF {
-                                ui.painter().circle_stroke(cr.center(), 8.5, Stroke::new(1.0, LIGHT_DIVIDER));
+                                ui.painter().circle_stroke(cr.center(), 8.5, Stroke::new(1.0, LIGHT_DIVIDER()));
                             }
                             if resp.clicked() {
                                 pick = Some(Some(rgb_u32(*c)));
@@ -284,7 +284,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, ds: &mut DrawState) -> Option<bo
 fn canvas(app: &mut App, ui: &mut Ui, ctx: &egui::Context, ds: &mut DrawState, area: Rect) {
     let p = ui.painter().clone();
     // checkerboard background like a transparent canvas
-    p.rect_filled(area, 0.0, Color32::from_gray(245));
+    p.rect_filled(area, 0.0, themed(Color32::from_gray(245), Color32::from_rgb(0x1D, 0x1D, 0x23)));
     let tile = 12.0;
     let painter = p.with_clip_rect(area);
     let mut y = area.top();
@@ -304,7 +304,7 @@ fn canvas(app: &mut App, ui: &mut Ui, ctx: &egui::Context, ds: &mut DrawState, a
     let sh = ds.spec.height * scale;
     let surf = Rect::from_center_size(area.center(), vec2(sw, sh));
     painter.rect_filled(surf, 0.0, ds.spec.background.map(to_c32).unwrap_or(Color32::WHITE));
-    painter.rect_stroke(surf, 0.0, Stroke::new(1.0, DIVIDER), StrokeKind::Outside);
+    painter.rect_stroke(surf, 0.0, Stroke::new(1.0, DIVIDER()), StrokeKind::Outside);
     // rendered shapes texture
     let key = ds.rev;
     let need = app.ui.chart_tex.as_ref().map(|(k, _)| *k != key + 1_000_000).unwrap_or(true);
@@ -523,9 +523,9 @@ fn canvas(app: &mut App, ui: &mut Ui, ctx: &egui::Context, ds: &mut DrawState, a
         let s = &ds.spec.shapes[i];
         let (x, y, w, h) = s.bounds();
         let r = Rect::from_min_size(to_sc(x, y), vec2(w, h) * scale);
-        painter.rect_stroke(r, 0.0, Stroke::new(1.0, ACCENT), StrokeKind::Middle);
+        painter.rect_stroke(r, 0.0, Stroke::new(1.0, ACCENT()), StrokeKind::Middle);
         for hp in crate::render::handle_points(r) {
-            painter.rect_filled(Rect::from_center_size(hp, vec2(8.0, 8.0)), 0.0, ACCENT);
+            painter.rect_filled(Rect::from_center_size(hp, vec2(8.0, 8.0)), 0.0, ACCENT());
         }
     }
     // inline text editing
